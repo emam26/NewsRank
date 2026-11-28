@@ -1,4 +1,4 @@
-"""Small, cached GNews adapter for current publisher headlines."""
+"""Small cached adapters for current publisher headlines."""
 
 from __future__ import annotations
 
@@ -14,12 +14,15 @@ from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, urlopen
 
 API_KEY = os.getenv("GNEWS_API_KEY", "").strip()
+FREENEWSAPI_KEY = os.getenv("FREENEWSAPI_KEY", "").strip()
 CACHE_SECONDS = 60 * 60
 STALE_SECONDS = 2 * 60 * 60
 ERROR_RETRY_SECONDS = 60
 _cache: dict[str, tuple[float, list[dict]]] = {}
 _retry_after: dict[str, float] = {}
 _cache_lock = Lock()
+_free_request_lock = Lock()
+_free_last_request = 0.0
 
 _CATEGORIES = {
     "general": "Top headlines",
@@ -32,10 +35,11 @@ _TONES = {"general": "amber", "technology": "violet", "sports": "green"}
 def fetch_headlines(category: str) -> tuple[list[dict], str]:
     """Return normalized headlines and a source state without exposing API errors."""
     if not API_KEY:
-        return [], "demo"
+        return _fetch_freenews(category) if FREENEWSAPI_KEY else ([], "demo")
 
     category = category if category in _CATEGORIES else "general"
     now = time.monotonic()
+    use_backup = False
     with _cache_lock:
         cached = _cache.get(category)
         if cached and now - cached[0] < CACHE_SECONDS:
@@ -43,22 +47,26 @@ def fetch_headlines(category: str) -> tuple[list[dict], str]:
         if _retry_after.get(category, 0) > now:
             if cached and now - cached[0] < STALE_SECONDS:
                 return [dict(article) for article in cached[1]], "stale"
-            return [], "unavailable"
-        try:
-            articles = _request_headlines(category)
-        except (OSError, ValueError, NewsSourceError):
-            _retry_after[category] = now + ERROR_RETRY_SECONDS
-            if cached and now - cached[0] < STALE_SECONDS:
-                return [dict(article) for article in cached[1]], "stale"
-            return [], "unavailable"
-        if not articles:
-            _retry_after[category] = now + ERROR_RETRY_SECONDS
-            if cached and now - cached[0] < STALE_SECONDS:
-                return [dict(article) for article in cached[1]], "stale"
-            return [], "unavailable"
-        _cache[category] = (time.monotonic(), articles)
-        _retry_after.pop(category, None)
-        return [dict(article) for article in articles], "live"
+            use_backup = True
+        else:
+            try:
+                articles = _request_headlines(category)
+            except (OSError, ValueError, NewsSourceError):
+                _retry_after[category] = now + ERROR_RETRY_SECONDS
+                if cached and now - cached[0] < STALE_SECONDS:
+                    return [dict(article) for article in cached[1]], "stale"
+                use_backup = True
+            else:
+                if not articles:
+                    _retry_after[category] = now + ERROR_RETRY_SECONDS
+                    if cached and now - cached[0] < STALE_SECONDS:
+                        return [dict(article) for article in cached[1]], "stale"
+                    use_backup = True
+                else:
+                    _cache[category] = (time.monotonic(), articles)
+                    _retry_after.pop(category, None)
+                    return [dict(article) for article in articles], "live"
+    return _fetch_freenews(category) if use_backup else ([], "unavailable")
 
 
 class NewsSourceError(Exception):
@@ -81,6 +89,108 @@ def _request_headlines(category: str) -> list[dict]:
         raise NewsSourceError("The news provider returned an invalid response")
 
     return _normalize_articles(payload["articles"], category)
+
+
+def _fetch_freenews(category: str) -> tuple[list[dict], str]:
+    """Use FreeNewsApi only when GNews is not configured or cannot serve a feed."""
+    if not FREENEWSAPI_KEY:
+        return [], "unavailable"
+
+    category = category if category in _CATEGORIES else "general"
+    now = time.monotonic()
+    cache_key = f"freenews:{category}"
+    with _cache_lock:
+        cached = _cache.get(cache_key)
+        if cached and now - cached[0] < CACHE_SECONDS:
+            return [dict(article) for article in cached[1]], "live"
+        if _retry_after.get(cache_key, 0) > now:
+            if cached and now - cached[0] < STALE_SECONDS:
+                return [dict(article) for article in cached[1]], "stale"
+            return [], "unavailable"
+        try:
+            articles = _request_freenews(category)
+        except (OSError, ValueError, NewsSourceError):
+            _retry_after[cache_key] = now + ERROR_RETRY_SECONDS
+            if cached and now - cached[0] < STALE_SECONDS:
+                return [dict(article) for article in cached[1]], "stale"
+            return [], "unavailable"
+        if not articles:
+            _retry_after[cache_key] = now + ERROR_RETRY_SECONDS
+            if cached and now - cached[0] < STALE_SECONDS:
+                return [dict(article) for article in cached[1]], "stale"
+            return [], "unavailable"
+        _cache[cache_key] = (time.monotonic(), articles)
+        _retry_after.pop(cache_key, None)
+        return [dict(article) for article in articles], "live"
+
+
+def _request_freenews(category: str) -> list[dict]:
+    topic = {"technology": "technology", "sports": "sports", "general": "world"}[category]
+    listing = _freenews_request("/v1/news", {"language": "en", "country": "US", "topic": topic, "order_by": "recent"})
+    items = listing.get("data") if isinstance(listing, dict) else None
+    if not isinstance(items, list):
+        raise NewsSourceError("FreeNewsApi returned an invalid article list")
+
+    result = []
+    for item in items[:10]:
+        if not isinstance(item, dict) or not item.get("uuid"):
+            continue
+        detail = _freenews_request("/v1/details", {"uuid": str(item["uuid"])})
+        article = detail.get("data") if isinstance(detail, dict) else None
+        if not isinstance(article, dict):
+            continue
+        url = str(article.get("original_url") or "").strip()
+        title = html.unescape(str(article.get("title") or item.get("title") or "")).strip()
+        publisher = html.unescape(str(article.get("publisher") or item.get("publisher") or "Publisher")).strip()
+        image_url = str(article.get("thumbnail") or "").strip()
+        parsed_url = urlsplit(url)
+        parsed_image = urlsplit(image_url)
+        if not title or parsed_url.scheme != "https" or not parsed_url.hostname:
+            continue
+        if parsed_image.scheme != "https" or not parsed_image.hostname:
+            image_url = ""
+        result.append({
+            "id": hashlib.sha256(url.encode("utf-8")).hexdigest()[:16],
+            "category": _article_category(category, title, ""),
+            "subcategory": publisher,
+            "title": title[:300],
+            "summary": "",
+            "byline": publisher,
+            "minutes": 0,
+            "tone": _TONES.get(category, "amber"),
+            "source_name": publisher,
+            "source_url": "",
+            "url": url,
+            "image_url": image_url,
+            "published_at": str(article.get("published_at") or item.get("published_at") or ""),
+            "provider_rank": len(result),
+            "provider_name": "FreeNewsApi.io",
+        })
+    return result
+
+
+def _freenews_request(path: str, params: dict[str, str]) -> dict:
+    """Call FreeNewsApi at its documented 2 requests/second maximum."""
+    global _free_last_request
+    with _free_request_lock:
+        delay = 0.51 - (time.monotonic() - _free_last_request)
+        if delay > 0:
+            time.sleep(delay)
+        query = urlencode(params)
+        request = Request(
+            f"https://api.freenewsapi.io{path}?{query}",
+            headers={"Accept": "application/json", "User-Agent": "NewsRank/0.1", "x-api-key": FREENEWSAPI_KEY},
+        )
+        try:
+            with urlopen(request, timeout=10) as response:
+                payload = json.loads(response.read())
+        except (URLError, TimeoutError, json.JSONDecodeError) as error:
+            raise NewsSourceError("FreeNewsApi request failed") from error
+        finally:
+            _free_last_request = time.monotonic()
+    if not isinstance(payload, dict):
+        raise NewsSourceError("FreeNewsApi returned an invalid response")
+    return payload
 
 
 def _normalize_articles(items: list, category: str) -> list[dict]:
@@ -114,6 +224,7 @@ def _normalize_articles(items: list, category: str) -> list[dict]:
             "image_url": image_url,
             "published_at": str(item.get("publishedAt") or ""),
             "provider_rank": len(result),
+            "provider_name": "GNews",
         })
     return result
 

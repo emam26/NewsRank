@@ -6,7 +6,7 @@ const API = import.meta.env.VITE_API_URL || 'http://localhost:8000'
 type Story = {
   id: string; category: string; subcategory: string; title: string; summary: string
   byline: string; minutes: number; tone: string; reason: string
-  source_name?: string; url?: string; image_url?: string; published_at?: string
+  source_name?: string; provider_name?: string; url?: string; image_url?: string; published_at?: string
 }
 type Profile = { id: string; name: string; description: string; history_count: number }
 type Feed = { profile_id: string; tab: string; history_count: number; fallback: boolean; source_mode: 'live' | 'live_cached' | 'demo' | 'unavailable'; source_message: string; articles: Story[] }
@@ -152,7 +152,7 @@ export default function App() {
           <div className={`modal-art art-${selected.tone}${selected.image_url ? ' has-image' : ''}`}>{selected.image_url && <img className="article-image" src={selected.image_url} alt="" loading="lazy" referrerPolicy="strict-origin-when-cross-origin" onError={(event) => { event.currentTarget.style.display = 'none'; event.currentTarget.parentElement?.classList.remove('has-image') }}/>}<span className="art-orbit orbit-one"/><span className="art-orbit orbit-two"/><span className="art-symbol">{toneGlyph[selected.tone] || '✳'}</span></div>
           <div className="modal-content"><div className="story-meta"><span className="category-pill">{selected.category}</span><span>{selected.source_name || selected.subcategory}</span>{selected.published_at && <><span>·</span><span>{formatDate(selected.published_at)}</span></>}</div><h2 id="modal-title">{selected.title}</h2>{selected.summary && <p className="modal-summary">{selected.summary}</p>}<div className="modal-byline">{selected.source_name ? `Publisher: ${selected.source_name}` : 'Original NewsRank demo copy'}</div>
             <div className="modal-divider"/><p className="article-body">{selected.url
-              ? 'This headline and short description were supplied by GNews. NewsRank links to the publisher’s original article; it does not independently fact-check the story.'
+              ? `This headline was supplied through ${selected.provider_name || 'a news provider'}. NewsRank links to the publisher’s original article; it does not independently fact-check the story.`
               : 'This is an original sample story for the NewsRank demo, not a report from a news publisher.'} Opening a story records a click for <strong>{profile?.name || 'this reader'}</strong> so the next feed can respond to that interest.</p>
             {notice && <div className="saved-notice" role="status">{notice}</div>}
             {selected.url
