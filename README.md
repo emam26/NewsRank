@@ -30,8 +30,9 @@ Requires Python 3.10+ and Node.js 20.19+ (or 22.12+).
 From the repository root, in PowerShell. To use current publisher headlines, create a free GNews account and API key, then save the key only in your local `.env` file. The free plan is for non-commercial use, allows 100 requests/day and up to 10 articles/request, and delays articles by 12 hours. The server caches each category for an hour to limit requests. See [GNews pricing](https://gnews.io/pricing) and the [top-headlines API](https://docs.gnews.io/endpoints/top-headlines-endpoint).
 
 ```powershell
-Copy-Item .env.example .env
-# Edit .env and set GNEWS_API_KEY to your private key.
+notepad .env
+# Add this line in Notepad, replacing the placeholder with your private key:
+# GNEWS_API_KEY=your-private-key
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install -r requirements.txt
