@@ -90,10 +90,13 @@ def _normalize_articles(items: list, category: str) -> list[dict]:
             continue
         url = str(item.get("url") or "").strip()
         title = html.unescape(str(item.get("title") or "")).strip()
+        image_url = str(item.get("image") or "").strip()
         source = item.get("source") if isinstance(item.get("source"), dict) else {}
         source_name = html.unescape(str(source.get("name") or "Publisher")).strip()
         if not title or urlsplit(url).scheme != "https" or not urlsplit(url).hostname:
             continue
+        if urlsplit(image_url).scheme != "https" or not urlsplit(image_url).hostname:
+            image_url = ""
 
         source_category = _article_category(category, title, str(item.get("description") or ""))
         result.append({
@@ -108,6 +111,7 @@ def _normalize_articles(items: list, category: str) -> list[dict]:
             "source_name": source_name,
             "source_url": str(source.get("url") or ""),
             "url": url,
+            "image_url": image_url,
             "published_at": str(item.get("publishedAt") or ""),
             "provider_rank": len(result),
         })

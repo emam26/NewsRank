@@ -40,7 +40,7 @@ python -m pip install -e .
 uvicorn newsrank.api:app --reload --app-dir src --env-file .env
 ```
 
-Keep `.env` local; it is ignored by Git. The frontend never receives the key. Without a key, NewsRank uses the clearly labeled original sample catalog. GNews supplies headlines and short descriptions, not full articles. Cards show the source and date; the article panel links to the publisher. NewsRank does not verify the claims in linked stories. Keep this as a local non-commercial project on the Free plan. GNews's current terms also restrict competing services and do not grant rights to third-party article content, so review the provider terms and obtain appropriate content rights before publishing or distributing the app.
+Keep `.env` local; it is ignored by Git. The frontend never receives the key. Without a key, NewsRank uses the clearly labeled original sample catalog. GNews supplies headlines, short descriptions, and image URLs, not full articles. Cards show provider images when available, with original artwork as a fallback; they also show the source and date and link to the publisher. NewsRank does not verify the claims in linked stories. Keep this as a local non-commercial project on the Free plan. GNews's current terms also restrict competing services and do not grant rights to third-party article content, so review the provider terms and obtain appropriate content rights before publishing or distributing the app.
 
 ### Frontend
 

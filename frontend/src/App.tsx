@@ -6,7 +6,7 @@ const API = import.meta.env.VITE_API_URL || 'http://localhost:8000'
 type Story = {
   id: string; category: string; subcategory: string; title: string; summary: string
   byline: string; minutes: number; tone: string; reason: string
-  source_name?: string; url?: string; published_at?: string
+  source_name?: string; url?: string; image_url?: string; published_at?: string
 }
 type Profile = { id: string; name: string; description: string; history_count: number }
 type Feed = { profile_id: string; tab: string; history_count: number; fallback: boolean; source_mode: 'live' | 'live_cached' | 'demo' | 'unavailable'; source_message: string; articles: Story[] }
@@ -114,7 +114,7 @@ export default function App() {
         {!busy && !error && featured && <>
           <div className="section-kicker"><span>{tab === 'trending' ? isLive ? 'TOP HEADLINES' : 'DEMO POPULARITY' : 'THE LEAD'}</span><span className="section-rule" /><span>01 — {String(stories.length).padStart(2, '0')}</span></div>
           <button className="feature-card" onClick={() => void openStory(featured)}>
-            <div className={`story-art art-${featured.tone}`} aria-hidden="true"><span className="art-orbit orbit-one"/><span className="art-orbit orbit-two"/><span className="art-symbol">{toneGlyph[featured.tone] || '✳'}</span><span className="art-caption">{isLive ? <>PUBLISHER<br />HEADLINE</> : <>DEMO STORY<br />NOT LIVE NEWS</>}</span></div>
+            <div className={`story-art art-${featured.tone}${featured.image_url ? ' has-image' : ''}`} aria-hidden="true">{featured.image_url && <img className="article-image" src={featured.image_url} alt="" referrerPolicy="strict-origin-when-cross-origin" onError={(event) => { event.currentTarget.style.display = 'none'; event.currentTarget.parentElement?.classList.remove('has-image') }}/>}<span className="art-orbit orbit-one"/><span className="art-orbit orbit-two"/><span className="art-symbol">{toneGlyph[featured.tone] || '✳'}</span><span className="art-caption">{isLive ? <>PUBLISHER<br />HEADLINE</> : <>DEMO STORY<br />NOT LIVE NEWS</>}</span></div>
             <div className="feature-copy"><div className="story-meta"><span className="category-pill">{featured.category}</span><span>{featured.subcategory}</span><span className="meta-sep">·</span>{featured.source_name ? <span>{formatDate(featured.published_at)}</span> : <span><Clock3 size={13} /> {featured.minutes} min read</span>}</div>
               <div className="feature-label">{isLive ? 'FROM THE PUBLISHER' : 'ORIGINAL DEMO STORY'}</div><h2>{featured.title}</h2><p>{featured.summary || 'Open the publisher’s original report for details.'}</p>
               <div className="story-bottom"><span className="byline">{featured.source_name ? <>{featured.source_name} · {formatDate(featured.published_at)}</> : 'Original NewsRank demo copy'}</span><span className="read-link">Open story <ArrowUpRight size={15} /></span></div>
@@ -125,7 +125,7 @@ export default function App() {
           <div className="grid-heading"><div><span className="eyebrow-line" /><h2>More to explore</h2></div><span>CURATED FOR YOUR NEXT READ</span></div>
           <section className="story-grid" aria-label="More stories">
             {stories.slice(1).map((story, index) => <button className="story-card" key={story.id} onClick={() => void openStory(story)}>
-              <div className={`card-art art-${story.tone}`} aria-hidden="true"><span className="card-art-number">0{index + 2}</span><span className="card-art-symbol">{toneGlyph[story.tone] || '✳'}</span></div>
+              <div className={`card-art art-${story.tone}${story.image_url ? ' has-image' : ''}`} aria-hidden="true">{story.image_url && <img className="article-image" src={story.image_url} alt="" loading="lazy" referrerPolicy="strict-origin-when-cross-origin" onError={(event) => { event.currentTarget.style.display = 'none'; event.currentTarget.parentElement?.classList.remove('has-image') }}/>}<span className="card-art-number">0{index + 2}</span><span className="card-art-symbol">{toneGlyph[story.tone] || '✳'}</span></div>
               <div className="story-meta"><span className="category-pill">{story.category}</span><span>{story.source_name || story.subcategory}</span></div>
               <h3>{story.title}</h3><p>{story.summary}</p>
               <div className="card-footer"><span>{story.published_at ? formatDate(story.published_at) : 'DEMO STORY'}</span><span className="card-arrow"><ArrowUpRight size={15} /></span></div>
@@ -149,7 +149,7 @@ export default function App() {
         onCancel={(event) => { event.preventDefault(); setSelected(null) }}
         onClick={(event) => event.target === event.currentTarget && setSelected(null)}>
           <button autoFocus className="modal-close icon-button" aria-label="Close article" onClick={() => setSelected(null)}><X size={19} /></button>
-          <div className={`modal-art art-${selected.tone}`}><span className="art-orbit orbit-one"/><span className="art-orbit orbit-two"/><span className="art-symbol">{toneGlyph[selected.tone] || '✳'}</span></div>
+          <div className={`modal-art art-${selected.tone}${selected.image_url ? ' has-image' : ''}`}>{selected.image_url && <img className="article-image" src={selected.image_url} alt="" loading="lazy" referrerPolicy="strict-origin-when-cross-origin" onError={(event) => { event.currentTarget.style.display = 'none'; event.currentTarget.parentElement?.classList.remove('has-image') }}/>}<span className="art-orbit orbit-one"/><span className="art-orbit orbit-two"/><span className="art-symbol">{toneGlyph[selected.tone] || '✳'}</span></div>
           <div className="modal-content"><div className="story-meta"><span className="category-pill">{selected.category}</span><span>{selected.source_name || selected.subcategory}</span>{selected.published_at && <><span>·</span><span>{formatDate(selected.published_at)}</span></>}</div><h2 id="modal-title">{selected.title}</h2>{selected.summary && <p className="modal-summary">{selected.summary}</p>}<div className="modal-byline">{selected.source_name ? `Publisher: ${selected.source_name}` : 'Original NewsRank demo copy'}</div>
             <div className="modal-divider"/><p className="article-body">{selected.url
               ? 'This headline and short description were supplied by GNews. NewsRank links to the publisher’s original article; it does not independently fact-check the story.'

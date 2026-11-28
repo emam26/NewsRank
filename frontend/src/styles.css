@@ -258,6 +258,40 @@ a {
   display: grid;
   place-items: center;
 }
+.article-image {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.story-art.has-image::after,
+.card-art.has-image::after,
+.modal-art.has-image::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: auto;
+  height: auto;
+  border: 0;
+  border-radius: 0;
+  background: linear-gradient(180deg, transparent 52%, rgba(0, 0, 0, 0.48));
+  transform: none;
+  z-index: 1;
+}
+.has-image .art-caption,
+.has-image .card-art-number {
+  z-index: 2;
+  color: #fff;
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.55);
+}
+.has-image .art-orbit,
+.has-image .art-symbol,
+.has-image .card-art-symbol,
+.has-image .art-caption {
+  display: none;
+}
 .art-violet {
   background:
     radial-gradient(ellipse at 70% 19%, #d8c3ee 0, transparent 25%),
