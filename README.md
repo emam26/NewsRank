@@ -1,12 +1,14 @@
 # NewsRank
 
-NewsRank is a small news feed demo built around one measurable question: **does adding reader history improve the order of clicked stories over recent popularity?** The UI uses a short catalog of original sample stories and three clearly labeled demo readers. Offline model evidence comes only from a real, local MIND-small evaluation; no benchmark scores are checked in or shown before a run.
+NewsRank is a small personalized news feed built around one measurable question: **does adding reader history improve the order of clicked stories over a popularity baseline?** With a local GNews API key, the feed shows real publisher headlines from many outlets and links back to each publisher. Without a key or when the provider is unavailable, it clearly marks and shows original sample stories. Publisher sourcing does not mean independent fact-checking.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
     UI[React + TypeScript feed] -->|profile, tab, clicks| API[FastAPI]
+    API -->|cached headline request| NEWS[GNews API]
+    NEWS -->|publisher title, description, URL, source and date| API
     API --> FEAT[src/newsrank/features.py]
     API --> DB[(Local SQLite clicks)]
     TSV[MIND-small TSV files] --> INGEST[Validate + versioned Parquet]
@@ -17,7 +19,7 @@ flowchart LR
     REPORT --> API
 ```
 
-The same three candidate features are used in evaluation and serving: 24-hour click popularity, TF-IDF similarity to the reader's clicked articles, and the reader's share of clicks in the candidate's category. The feed retrieves from the small demo catalog, then uses a trained LambdaRank model when `artifacts/ranker.joblib` exists. Before training, personalized profiles use a deterministic feature-weighted fallback; an empty history uses popularity.
+Technology, sports, and new-reader profiles request their matching GNews categories. Clicks are saved locally and rerank the current headline set using text similarity and category interest. This is a small content based recommender, not a model trained on your personal data. The trained LambdaRank model is for the separate offline MIND evaluation and is not applied to live GNews articles, whose popularity features have not been validated against MIND. Demo stories can use that model when `artifacts/ranker.joblib` exists; otherwise they use a small deterministic score. The **Trending** tab uses GNews top headlines, which are based on Google News rankings, rather than clicks from NewsRank readers.
 
 ## Run the demo
 
@@ -25,15 +27,19 @@ Requires Python 3.10+ and Node.js 20.19+ (or 22.12+).
 
 ### API
 
-From the repository root, in PowerShell:
+From the repository root, in PowerShell. To use current publisher headlines, create a free GNews account and API key, then save the key only in your local `.env` file. The free plan is for non-commercial use, allows 100 requests/day and up to 10 articles/request, and delays articles by 12 hours. The server caches each category for an hour to limit requests. See [GNews pricing](https://gnews.io/pricing) and the [top-headlines API](https://docs.gnews.io/endpoints/top-headlines-endpoint).
 
 ```powershell
+Copy-Item .env.example .env
+# Edit .env and set GNEWS_API_KEY to your private key.
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install -r requirements.txt
 python -m pip install -e .
-uvicorn newsrank.api:app --reload --app-dir src
+uvicorn newsrank.api:app --reload --app-dir src --env-file .env
 ```
+
+Keep `.env` local; it is ignored by Git. The frontend never receives the key. Without a key, NewsRank uses the clearly labeled original sample catalog. GNews supplies headlines and short descriptions, not full articles. Cards show the source and date; the article panel links to the publisher. NewsRank does not verify the claims in linked stories. Keep this as a local non-commercial project on the Free plan. GNews's current terms also restrict competing services and do not grant rights to third-party article content, so review the provider terms and obtain appropriate content rights before publishing or distributing the app.
 
 ### Frontend
 
@@ -49,13 +55,13 @@ Open the local URL Vite prints (normally `http://127.0.0.1:5173`). The API is at
 
 ## Two-minute demo walkthrough
 
-1. Open **For You** as **Technology reader** and note the technology-heavy lead story.
-2. Switch to **Sports reader**. Its seeded sample history should produce a visibly different feed.
-3. Open a story; the click is saved locally and the feed refreshes behind the article panel.
-4. Switch to **New reader**. With no history, the API returns the popularity order.
-5. Choose **Trending** to see the shared popularity feed, then scroll to **Model results**. It clearly says the evaluation has not run until the local MIND pipeline creates measured output.
+1. Open **For You** as **Technology reader**, then switch to **Sports reader**. The source category and seeded demo history produce different feeds.
+2. Open a publisher headline. NewsRank records that profile's click locally and offers a link to the original article; the feed refreshes behind the panel.
+3. Switch to **New reader**. With no click history, it shows GNews general top headlines.
+4. Choose **Trending** to see GNews top headlines. This is the provider's ranking, not NewsRank's own readership data.
+5. Scroll to **Model results**. It reports no evaluation until the local MIND pipeline creates measured results.
 
-The technology and sports histories are seeded demo interactions, not real user data. The sample articles are original demo copy and are separate from MIND.
+Technology and sports start with seeded sample interactions, not real user data. Clicks are local. Sample stories are original demo copy and are separate from GNews and MIND.
 
 ## MIND-small data and license
 

@@ -723,6 +723,21 @@ a {
   color: #777970;
   font-size: 12px;
 }
+.source-notice {
+  margin: 14px 0;
+  padding: 10px 13px;
+  border-left: 2px solid #aaa99e;
+  background: #efede7;
+  color: #65675f;
+  font-size: 11px;
+  line-height: 1.5;
+}
+.source-notice.source-live {
+  border-color: #73866b;
+}
+.source-notice.source-demo {
+  border-color: #bd765c;
+}
 .loading-state {
   display: flex;
   align-items: center;

@@ -1,0 +1,54 @@
+import json
+
+from newsrank import news_source
+
+
+class FakeResponse:
+    def __init__(self, payload):
+        self.body = json.dumps(payload).encode("utf-8")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return False
+
+    def read(self):
+        return self.body
+
+
+def test_fetch_headlines_normalizes_attribution_and_caches(monkeypatch):
+    news_source.clear_cache()
+    monkeypatch.setattr(news_source, "API_KEY", "local-test-key")
+    calls = []
+    monkeypatch.setattr(news_source, "urlopen", lambda *_args, **_kwargs: (
+        calls.append(True) or FakeResponse({"articles": [
+            {
+                "title": "A real headline", "description": "A short summary", "url": "https://publisher.example/story",
+                "publishedAt": "2026-11-28T10:00:00Z", "source": {"name": "Publisher", "url": "https://publisher.example"},
+            },
+            {"title": "Skip insecure links", "url": "http://publisher.example/story", "source": {"name": "Publisher"}},
+        ]})
+    ))
+
+    articles, state = news_source.fetch_headlines("technology")
+    cached, cached_state = news_source.fetch_headlines("technology")
+
+    assert state == cached_state == "live"
+    assert len(articles) == 1
+    assert articles[0]["source_name"] == "Publisher"
+    assert articles[0]["url"] == "https://publisher.example/story"
+    assert articles[0]["category"] == "Technology"
+    assert articles[0]["id"] == cached[0]["id"]
+    assert len(calls) == 1
+    news_source.clear_cache()
+
+
+def test_news_source_without_key_uses_demo_mode(monkeypatch):
+    monkeypatch.setattr(news_source, "API_KEY", "")
+    assert news_source.fetch_headlines("general") == ([], "demo")
+
+
+def test_general_headline_categories_use_whole_words():
+    assert news_source._article_category("general", "AI researchers announce a chip design", "") == "Technology"
+    assert news_source._article_category("general", "Chairman discusses next year's plans", "") == "World"

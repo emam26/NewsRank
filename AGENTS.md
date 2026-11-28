@@ -11,6 +11,8 @@ Build a small, interview-ready news recommender. The demo feed uses original sam
 - Shared candidate features live in `src/newsrank/features.py` and are used by offline ranking and serving.
 - MIND files, SQLite state, trained models, and generated results stay under ignored `data/` or `artifacts/` paths.
 - MIND data requires the user's acceptance of Microsoft's research license terms. Do not accept those terms on the user's behalf.
+- Live headlines use the GNews API only when `GNEWS_API_KEY` is in the local, ignored `.env`; keep the key server-side and never commit it. The no-key/provider-error path is labeled sample demo content.
+- Show publisher/source/date and link to the original article. Do not claim GNews-indexed stories are independently fact-checked. MIND results are offline ranking evidence, not live-feed validation.
 - Prefer small, direct implementations. Add a dependency or abstraction only when it supports a required capability.
 
 ## Reuse before reading

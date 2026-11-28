@@ -15,6 +15,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
 from .recommender import load_catalog, rank_articles
+from .news_source import fetch_headlines
 
 ROOT = Path(__file__).resolve().parents[2]
 DB_PATH = Path(os.getenv("NEWSRANK_DB_PATH", ROOT / "data" / "newsrank.db"))
@@ -22,6 +23,10 @@ RESULTS_PATH = Path(os.getenv("NEWSRANK_RESULTS_PATH", ROOT / "data" / "results"
 METRICS_PATH = ROOT / "data" / "results" / "requests.jsonl"
 ARTICLES = load_catalog()
 article_by_id = {article["id"]: article for article in ARTICLES}
+live_article_by_id: dict[str, tuple[float, dict]] = {}
+article_cache_lock = Lock()
+ARTICLE_CACHE_SECONDS = 2 * 60 * 60
+MAX_CACHED_ARTICLES = 30
 latencies = deque(maxlen=2000)
 metrics_lock = Lock()
 
@@ -42,16 +47,45 @@ def connect() -> sqlite3.Connection:
     return db
 
 
+def _remember_live_articles(articles: list[dict]) -> None:
+    now = time.monotonic()
+    with article_cache_lock:
+        for article_id, (saved_at, _) in list(live_article_by_id.items()):
+            if now - saved_at >= ARTICLE_CACHE_SECONDS:
+                del live_article_by_id[article_id]
+        for article in articles:
+            live_article_by_id[article["id"]] = (now, article)
+        while len(live_article_by_id) > MAX_CACHED_ARTICLES:
+            oldest = min(live_article_by_id, key=lambda key: live_article_by_id[key][0])
+            del live_article_by_id[oldest]
+
+
+def _live_article(article_id: str) -> dict | None:
+    with article_cache_lock:
+        cached = live_article_by_id.get(article_id)
+        if not cached:
+            return None
+        saved_at, article = cached
+        if time.monotonic() - saved_at >= ARTICLE_CACHE_SECONDS:
+            del live_article_by_id[article_id]
+            return None
+        return article
+
+
 def initialize_db() -> None:
     with connect() as db:
         db.execute("CREATE TABLE IF NOT EXISTS profiles (id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL)")
-        db.execute("CREATE TABLE IF NOT EXISTS clicks (id INTEGER PRIMARY KEY AUTOINCREMENT, profile_id TEXT NOT NULL, article_id TEXT NOT NULL, clicked_at TEXT NOT NULL)")
+        db.execute("CREATE TABLE IF NOT EXISTS clicks (id INTEGER PRIMARY KEY AUTOINCREMENT, profile_id TEXT NOT NULL, article_id TEXT NOT NULL, clicked_at TEXT NOT NULL, article_data TEXT)")
+        click_columns = {row[1] for row in db.execute("PRAGMA table_info(clicks)")}
+        if "article_data" not in click_columns:
+            db.execute("ALTER TABLE clicks ADD COLUMN article_data TEXT")
         profiles = [
-            ("technology", "Technology reader", "Demo profile · follows AI, startups and science"),
-            ("sports", "Sports reader", "Demo profile · follows football, cricket and tennis"),
-            ("new", "New reader", "Demo profile · no reading history yet"),
+            ("technology", "Technology reader", "Starts with technology headlines; clicks shape the feed"),
+            ("sports", "Sports reader", "Starts with sports headlines; clicks shape the feed"),
+            ("new", "New reader", "Starts with general headlines and no click history"),
         ]
         db.executemany("INSERT OR IGNORE INTO profiles VALUES (?, ?, ?)", profiles)
+        db.executemany("UPDATE profiles SET description=? WHERE id=?", [(item[2], item[0]) for item in profiles])
         seeded = db.execute("SELECT COUNT(*) FROM clicks WHERE profile_id IN ('technology','sports')").fetchone()[0]
         if not seeded:
             now = datetime.now(timezone.utc).isoformat()
@@ -99,21 +133,84 @@ def feed(profile_id: str = "technology", tab: str = Query("for-you", pattern="^(
         profile = db.execute("SELECT id FROM profiles WHERE id=?", (profile_id,)).fetchone()
         if profile is None:
             raise HTTPException(status_code=404, detail="Profile not found")
-        rows = db.execute("SELECT article_id FROM clicks WHERE profile_id=? ORDER BY id DESC LIMIT 100", (profile_id,)).fetchall()
-    history = [row["article_id"] for row in rows if row["article_id"] in article_by_id]
-    stories = rank_articles(ARTICLES, history, limit, trending=tab == "trending")
-    return {"profile_id": profile_id, "tab": tab, "history_count": len(rows), "fallback": not history or tab == "trending", "articles": stories}
+        rows = db.execute("SELECT article_id, article_data FROM clicks WHERE profile_id=? ORDER BY id DESC LIMIT 100", (profile_id,)).fetchall()
+
+    category = "general" if tab == "trending" or profile_id == "new" else profile_id
+    candidates, state = fetch_headlines(category)
+    if candidates:
+        source_mode = "live_cached" if state == "stale" else "live"
+        source_message = (
+            "GNews top headlines use Google News rankings; they are not NewsRank reader-click popularity."
+            if tab == "trending"
+            else f"GNews {category} headlines from multiple publishers. Clicks update this local profile's ranking."
+        )
+        if source_mode == "live_cached":
+            source_message = "GNews is temporarily unavailable; showing the last cached publisher headlines."
+    else:
+        candidates = ARTICLES
+        source_mode = "demo" if state == "demo" else "unavailable"
+        source_message = (
+            "GNews is unavailable; showing the original sample stories."
+            if state == "unavailable"
+            else "Showing original sample stories. Add GNEWS_API_KEY to your local .env for publisher headlines."
+        )
+
+    history_articles = []
+    for row in rows:
+        live_item = _live_article(row["article_id"])
+        if live_item:
+            history_articles.append(live_item)
+            continue
+        if row["article_data"]:
+            try:
+                item = json.loads(row["article_data"])
+                if isinstance(item, dict) and item.get("id"):
+                    history_articles.append(item)
+                    continue
+            except json.JSONDecodeError:
+                pass
+        item = article_by_id.get(row["article_id"])
+        if item:
+            history_articles.append(item)
+    history = [item["id"] for item in history_articles]
+
+    is_live = source_mode in {"live", "live_cached"}
+    if is_live:
+        _remember_live_articles(candidates)
+    stories = rank_articles(
+        candidates,
+        history,
+        limit,
+        trending=tab == "trending",
+        history_articles=history_articles,
+        preserve_source_order=is_live and (tab == "trending" or not history),
+        use_ranker=not is_live,
+    )
+    return {
+        "profile_id": profile_id,
+        "tab": tab,
+        "history_count": len(rows),
+        "fallback": not history or tab == "trending",
+        "source_mode": source_mode,
+        "source_message": source_message,
+        "articles": stories,
+    }
 
 
 @app.post("/api/articles/{article_id}/click")
 def click(article_id: str, payload: ClickRequest):
-    if article_id not in article_by_id:
+    article = article_by_id.get(article_id) or _live_article(article_id)
+    if article is None:
         raise HTTPException(status_code=404, detail="Article not found")
+    history_item = {key: article[key] for key in ("id", "title", "category") if key in article}
     with connect() as db:
         profile = db.execute("SELECT id FROM profiles WHERE id=?", (payload.profile_id,)).fetchone()
         if profile is None:
             raise HTTPException(status_code=404, detail="Profile not found")
-        db.execute("INSERT INTO clicks(profile_id, article_id, clicked_at) VALUES (?, ?, ?)", (payload.profile_id, article_id, datetime.now(timezone.utc).isoformat()))
+        db.execute(
+            "INSERT INTO clicks(profile_id, article_id, clicked_at, article_data) VALUES (?, ?, ?, ?)",
+            (payload.profile_id, article_id, datetime.now(timezone.utc).isoformat(), json.dumps(history_item)),
+        )
     return {"ok": True, "article_id": article_id, "profile_id": payload.profile_id}
 
 
