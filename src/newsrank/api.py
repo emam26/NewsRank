@@ -128,31 +128,42 @@ def profiles():
 
 
 @app.get("/api/feed")
-def feed(profile_id: str = "technology", tab: str = Query("for-you", pattern="^(for-you|trending)$"), limit: int = Query(10, ge=1, le=20)):
+def feed(
+    profile_id: str = "technology",
+    tab: str = Query("for-you", pattern="^(for-you|trending)$"),
+    limit: int = Query(10, ge=1, le=20),
+    category: str = Query("personalized", pattern="^(personalized|all|world|business|technology|science|health|sports|entertainment)$"),
+):
     with connect() as db:
         profile = db.execute("SELECT id FROM profiles WHERE id=?", (profile_id,)).fetchone()
         if profile is None:
             raise HTTPException(status_code=404, detail="Profile not found")
         rows = db.execute("SELECT article_id, article_data FROM clicks WHERE profile_id=? ORDER BY id DESC LIMIT 100", (profile_id,)).fetchall()
 
-    category = "general" if tab == "trending" or profile_id == "new" else profile_id
-    candidates, state = fetch_headlines(category)
+    if category == "personalized":
+        news_category = "general" if tab == "trending" or profile_id == "new" else profile_id
+    else:
+        news_category = "general" if category == "all" else category
+    candidates, state = fetch_headlines(news_category)
     if candidates:
         source_mode = "live_cached" if state == "stale" else "live"
         providers = list(dict.fromkeys(item.get("provider_name", "News provider") for item in candidates))
         provider_label = ", ".join(providers)
+        category_label = "headlines across topics" if category == "all" else f"{news_category} headlines"
         if tab == "trending" and providers == ["GNews"]:
             source_message = "GNews headlines use Google News rankings; this view is not ranked by NewsRank reader clicks."
         elif tab == "trending" and "GNews" in providers:
-            source_message = f"Live headlines from {provider_label}. GNews's order uses Google News rankings; this is not NewsRank reader-click popularity."
+            source_message = f"Live headlines from {provider_label}. GNews headlines follow Google News ordering; this is not NewsRank reader-click popularity."
         elif tab == "trending":
             source_message = f"Live headlines from {provider_label}. This view is not ranked by NewsRank reader clicks."
         else:
-            source_message = f"Live {category} headlines from {provider_label}. Clicks update this local profile's ranking."
+            source_message = f"Live {category_label} from {provider_label}. Clicks update this local profile's ranking."
         if source_mode == "live_cached":
             source_message = f"Live sources are temporarily unavailable; showing the last cached headlines from {provider_label}."
     else:
-        candidates = ARTICLES
+        candidates = ARTICLES if news_category == "general" else [
+            article for article in ARTICLES if article.get("category", "").lower() == news_category
+        ]
         source_mode = "demo" if state == "demo" else "unavailable"
         if state == "unavailable":
             source_message = "Live news sources are unavailable; showing the original sample stories."
@@ -193,6 +204,7 @@ def feed(profile_id: str = "technology", tab: str = Query("for-you", pattern="^(
     return {
         "profile_id": profile_id,
         "tab": tab,
+        "category": category,
         "history_count": len(rows),
         "fallback": not history or tab == "trending",
         "source_mode": source_mode,

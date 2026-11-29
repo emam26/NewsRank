@@ -27,27 +27,31 @@ _retry_after: dict[str, float] = {}
 _cache_lock = Lock()
 _free_request_lock = Lock()
 _free_last_request = 0.0
+FREENEWS_DETAIL_LIMIT = 5
 RSS_FEEDS = {
     category: tuple(dict.fromkeys(
         value.strip() for value in os.getenv(f"NEWS_RSS_{category.upper()}", "").split(",") if value.strip()
     ))[:3]
-    for category in ("general", "technology", "sports")
+    for category in ("general", "world", "business", "technology", "science", "health", "sports", "entertainment")
 }
 
 _CATEGORIES = {
     "general": "Top headlines",
+    "world": "World",
+    "business": "Business",
     "technology": "Technology",
+    "science": "Science",
+    "health": "Health",
     "sports": "Sports",
+    "entertainment": "Entertainment",
 }
-_TONES = {"general": "amber", "technology": "violet", "sports": "green"}
+_TONES = {"general": "amber", "world": "amber", "business": "gold", "technology": "violet", "science": "indigo", "health": "rose", "sports": "green", "entertainment": "rose"}
 
 
 def fetch_headlines(category: str) -> tuple[list[dict], str]:
     """Return normalized headlines and a source state without exposing API errors."""
     category = category if category in _CATEGORIES else "general"
     now = time.monotonic()
-    use_backup = False
-    articles = []
     with _cache_lock:
         cached = _cache.get(category)
         if cached and now - cached[0] < CACHE_SECONDS:
@@ -55,44 +59,26 @@ def fetch_headlines(category: str) -> tuple[list[dict], str]:
         if _retry_after.get(category, 0) > now:
             if cached and now - cached[0] < STALE_SECONDS:
                 return [dict(article) for article in cached[1]], "stale"
-            use_backup = True
-        else:
-            try:
-                articles = _request_sources(category)
-            except (OSError, ValueError, NewsSourceError):
-                _retry_after[category] = now + ERROR_RETRY_SECONDS
-                if cached and now - cached[0] < STALE_SECONDS:
-                    return [dict(article) for article in cached[1]], "stale"
-                use_backup = True
-            else:
-                if not articles:
-                    _retry_after[category] = now + ERROR_RETRY_SECONDS
-                    if cached and now - cached[0] < STALE_SECONDS:
-                        return [dict(article) for article in cached[1]], "stale"
-                    use_backup = True
-                elif not FREENEWSAPI_KEY or any(item.get("provider_name") == "GNews" for item in articles):
-                    _cache[category] = (time.monotonic(), articles)
-                    _retry_after.pop(category, None)
-                    return [dict(article) for article in articles], "live"
-                else:
-                    use_backup = True
-
-    if use_backup and FREENEWSAPI_KEY:
-        backup, backup_state = _fetch_freenews(category)
-        if backup_state == "live":
-            articles = _merge_articles(articles, backup)
+            return [], "unavailable"
+        try:
+            articles = _request_sources(category)
+        except (OSError, ValueError, NewsSourceError):
+            articles = []
         if articles:
-            with _cache_lock:
-                _cache[category] = (time.monotonic(), articles)
-                _retry_after.pop(category, None)
+            _cache[category] = (time.monotonic(), articles)
+            _retry_after.pop(category, None)
             return [dict(article) for article in articles], "live"
-        return backup, backup_state
-    return (articles, "live") if articles else ([], "unavailable")
+        _retry_after[category] = time.monotonic() + ERROR_RETRY_SECONDS
+        if cached and time.monotonic() - cached[0] < STALE_SECONDS:
+            return [dict(article) for article in cached[1]], "stale"
+        return [], "unavailable"
 
 
 def _request_sources(category: str) -> list[dict]:
-    """Fetch configured metadata sources concurrently, then merge in stable source order."""
+    """Fetch configured sources concurrently, preferring FreeNewsApi when keyed."""
     tasks = []
+    if FREENEWSAPI_KEY:
+        tasks.append(lambda: _request_freenews(category))
     if API_KEY:
         tasks.append(lambda: _request_headlines(category))
     tasks.append(lambda: _request_gdelt(category))
@@ -111,9 +97,14 @@ def _request_sources(category: str) -> list[dict]:
 
 def _request_gdelt(category: str) -> list[dict]:
     terms = {
-        "general": '(world OR politics OR government OR business OR economy OR science OR health)',
+        "general": '(world OR politics OR business OR technology OR science OR health OR sports OR entertainment)',
+        "world": '(world OR politics OR government OR election OR diplomacy)',
+        "business": '(business OR economy OR markets OR company OR finance)',
         "technology": '(technology OR software OR "artificial intelligence" OR cybersecurity OR chips)',
+        "science": '(science OR research OR space OR climate OR discovery)',
+        "health": '(health OR medicine OR hospital OR disease OR public health)',
         "sports": '(sports OR football OR soccer OR cricket OR tennis OR basketball)',
+        "entertainment": '(entertainment OR film OR movie OR music OR celebrities OR culture)',
     }[category]
     query = urlencode({
         "query": f"{terms} sourcelang:english",
@@ -141,6 +132,7 @@ def _request_gdelt(category: str) -> list[dict]:
             continue
         url = str(item.get("url") or "").strip()
         title = html.unescape(str(item.get("title") or "")).strip()
+        image_url = _safe_image_url(item.get("socialimage"))
         parsed_url = urlsplit(url)
         if not title or parsed_url.scheme != "https" or not parsed_url.hostname:
             continue
@@ -158,7 +150,7 @@ def _request_gdelt(category: str) -> list[dict]:
             "source_name": publisher,
             "source_url": f"https://{publisher}" if publisher != "News publisher" else "",
             "url": url,
-            "image_url": "",
+            "image_url": image_url,
             "published_at": _normalize_published_at(item.get("seendate")),
             "provider_rank": len(result),
             "provider_name": "GDELT",
@@ -204,6 +196,17 @@ def _request_rss(feed_url: str, category: str) -> list[dict]:
     for entry in entries[:10]:
         title = child_text(entry, {"title"})
         url = child_text(entry, {"link"})
+        image_url = ""
+        for media in entry.iter():
+            media_name = local_name(media.tag)
+            is_enclosure = media_name == "enclosure" or (media_name == "link" and media.attrib.get("rel") == "enclosure")
+            if media_name in {"thumbnail", "content"} or is_enclosure:
+                if media_name != "enclosure" or str(media.attrib.get("type", "")).startswith("image/"):
+                    if is_enclosure and not str(media.attrib.get("type", "")).startswith("image/"):
+                        continue
+                    image_url = _safe_image_url(media.attrib.get("url") or media.attrib.get("href"))
+                    if image_url:
+                        break
         parsed_url = urlsplit(url)
         if not title or parsed_url.scheme != "https" or not parsed_url.hostname:
             continue
@@ -219,7 +222,7 @@ def _request_rss(feed_url: str, category: str) -> list[dict]:
             "source_name": publisher,
             "source_url": home_url,
             "url": url,
-            "image_url": "",
+            "image_url": image_url,
             "published_at": _normalize_published_at(child_text(entry, {"pubdate", "published", "updated", "date"})),
             "provider_rank": len(result),
             "provider_name": "RSS",
@@ -268,6 +271,12 @@ def _normalize_published_at(value) -> str:
         return raw
 
 
+def _safe_image_url(value) -> str:
+    url = str(value or "").strip()
+    parsed = urlsplit(url)
+    return url if parsed.scheme == "https" and parsed.hostname else ""
+
+
 class NewsSourceError(Exception):
     pass
 
@@ -290,48 +299,17 @@ def _request_headlines(category: str) -> list[dict]:
     return _normalize_articles(payload["articles"], category)
 
 
-def _fetch_freenews(category: str) -> tuple[list[dict], str]:
-    """Use FreeNewsApi only when GNews is not configured or cannot serve a feed."""
-    if not FREENEWSAPI_KEY:
-        return [], "unavailable"
-
-    category = category if category in _CATEGORIES else "general"
-    now = time.monotonic()
-    cache_key = f"freenews:{category}"
-    with _cache_lock:
-        cached = _cache.get(cache_key)
-        if cached and now - cached[0] < CACHE_SECONDS:
-            return [dict(article) for article in cached[1]], "live"
-        if _retry_after.get(cache_key, 0) > now:
-            if cached and now - cached[0] < STALE_SECONDS:
-                return [dict(article) for article in cached[1]], "stale"
-            return [], "unavailable"
-        try:
-            articles = _request_freenews(category)
-        except (OSError, ValueError, NewsSourceError):
-            _retry_after[cache_key] = now + ERROR_RETRY_SECONDS
-            if cached and now - cached[0] < STALE_SECONDS:
-                return [dict(article) for article in cached[1]], "stale"
-            return [], "unavailable"
-        if not articles:
-            _retry_after[cache_key] = now + ERROR_RETRY_SECONDS
-            if cached and now - cached[0] < STALE_SECONDS:
-                return [dict(article) for article in cached[1]], "stale"
-            return [], "unavailable"
-        _cache[cache_key] = (time.monotonic(), articles)
-        _retry_after.pop(cache_key, None)
-        return [dict(article) for article in articles], "live"
-
-
 def _request_freenews(category: str) -> list[dict]:
-    topic = {"technology": "technology", "sports": "sports", "general": "world"}[category]
-    listing = _freenews_request("/v1/news", {"language": "en", "country": "US", "topic": topic, "order_by": "recent"})
+    filters = {"language": "en", "order_by": "recent"}
+    if category != "general":
+        filters["topic"] = category
+    listing = _freenews_request("/v1/news", filters)
     items = listing.get("data") if isinstance(listing, dict) else None
     if not isinstance(items, list):
         raise NewsSourceError("FreeNewsApi returned an invalid article list")
 
     result = []
-    for item in items[:10]:
+    for item in items[:FREENEWS_DETAIL_LIMIT]:
         if not isinstance(item, dict) or not item.get("uuid"):
             continue
         detail = _freenews_request("/v1/details", {"uuid": str(item["uuid"])})
@@ -341,13 +319,10 @@ def _request_freenews(category: str) -> list[dict]:
         url = str(article.get("original_url") or "").strip()
         title = html.unescape(str(article.get("title") or item.get("title") or "")).strip()
         publisher = html.unescape(str(article.get("publisher") or item.get("publisher") or "Publisher")).strip()
-        image_url = str(article.get("thumbnail") or "").strip()
+        image_url = _safe_image_url(article.get("thumbnail"))
         parsed_url = urlsplit(url)
-        parsed_image = urlsplit(image_url)
         if not title or parsed_url.scheme != "https" or not parsed_url.hostname:
             continue
-        if parsed_image.scheme != "https" or not parsed_image.hostname:
-            image_url = ""
         result.append({
             "id": hashlib.sha256(url.encode("utf-8")).hexdigest()[:16],
             "category": _article_category(category, title, ""),
@@ -399,14 +374,11 @@ def _normalize_articles(items: list, category: str) -> list[dict]:
             continue
         url = str(item.get("url") or "").strip()
         title = html.unescape(str(item.get("title") or "")).strip()
-        image_url = str(item.get("image") or "").strip()
+        image_url = _safe_image_url(item.get("image"))
         source = item.get("source") if isinstance(item.get("source"), dict) else {}
         source_name = html.unescape(str(source.get("name") or "Publisher")).strip()
         if not title or urlsplit(url).scheme != "https" or not urlsplit(url).hostname:
             continue
-        if urlsplit(image_url).scheme != "https" or not urlsplit(image_url).hostname:
-            image_url = ""
-
         source_category = _article_category(category, title, str(item.get("description") or ""))
         result.append({
             "id": hashlib.sha256(url.encode("utf-8")).hexdigest()[:16],
@@ -436,8 +408,9 @@ def _article_category(category: str, title: str, description: str) -> str:
         ("Technology", {"technology", "software", "ai", "chip", "cyber", "robot"}),
         ("Sports", {"sport", "sports", "football", "soccer", "cricket", "tennis", "basketball"}),
         ("Business", {"business", "market", "markets", "company", "economy", "stock", "trade"}),
-        ("Science", {"science", "research", "space", "study", "climate", "health"}),
-        ("Culture", {"culture", "film", "music", "book", "artist", "entertainment"}),
+        ("Health", {"health", "medicine", "medical", "hospital", "doctor", "disease", "patient"}),
+        ("Science", {"science", "research", "space", "study", "climate", "discovery"}),
+        ("Entertainment", {"culture", "film", "movie", "music", "book", "artist", "entertainment", "celebrity"}),
         ("World", {"world", "government", "election", "war", "president", "minister"}),
     )
     return next((name for name, words in topics if tokens & words), "World")

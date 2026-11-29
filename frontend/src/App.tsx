@@ -16,11 +16,13 @@ type Results = { available: boolean; status?: 'not_run' | 'error' | 'ready'; dat
 const toneGlyph: Record<string, string> = {
   violet: '✳', blue: '◈', slate: '⌘', cyan: '⌁', green: '◉', lime: '✦', orange: '◌', red: '✴', amber: '◍', gold: '◇', indigo: '✧', rose: '✳',
 }
+const categories = ['all', 'world', 'business', 'technology', 'science', 'health', 'sports', 'entertainment'] as const
 
 export default function App() {
   const [profiles, setProfiles] = useState<Profile[]>([])
   const [profileId, setProfileId] = useState('technology')
   const [tab, setTab] = useState<'for-you' | 'trending'>('for-you')
+  const [category, setCategory] = useState<(typeof categories)[number]>('all')
   const [feed, setFeed] = useState<Feed | null>(null)
   const [results, setResults] = useState<Results | null>(null)
   const [resultsStatus, setResultsStatus] = useState<'loading' | 'ready' | 'error'>('loading')
@@ -35,7 +37,7 @@ export default function App() {
     const requestId = ++feedRequest.current
     setBusy(true); setError('')
     try {
-      const response = await fetch(`${API}/api/feed?profile_id=${profileId}&tab=${tab}&limit=10`)
+      const response = await fetch(`${API}/api/feed?profile_id=${profileId}&tab=${tab}&category=${category}&limit=10`)
       if (!response.ok) throw new Error('Could not load the news feed.')
       const nextFeed = await response.json()
       if (requestId === feedRequest.current) setFeed(nextFeed)
@@ -44,7 +46,7 @@ export default function App() {
     } finally {
       if (requestId === feedRequest.current) setBusy(false)
     }
-  }, [profileId, tab])
+  }, [profileId, tab, category])
 
   useEffect(() => {
     fetch(`${API}/api/profiles`).then((r) => r.json()).then(setProfiles).catch(() => setError('The NewsRank API is not responding.'))
@@ -94,6 +96,9 @@ export default function App() {
       </header>
 
       <main id="top">
+        <nav className="category-nav" aria-label="News categories">
+          {categories.map((item) => <button key={item} type="button" aria-pressed={category === item} className={category === item ? 'active' : ''} onClick={() => setCategory(item)}>{item === 'all' ? 'All' : item[0].toUpperCase() + item.slice(1)}</button>)}
+        </nav>
         <section className="welcome-row">
           <div><div className="eyebrow"><span className="eyebrow-line" />{tab === 'trending' ? isLive ? 'TOP HEADLINES' : 'DEMO POPULARITY' : 'YOUR PERSONAL EDITION'}</div>
             <h1>{tab === 'trending' ? isLive ? <>What’s in the<br /><em>top headlines.</em></> : <>Popular in the<br /><em>demo catalog.</em></> : <>A little more<br /><em>your kind of news.</em></>}</h1>

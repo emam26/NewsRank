@@ -101,6 +101,31 @@ a {
   left: 0;
   right: 0;
 }
+.category-nav {
+  display: flex;
+  gap: 8px;
+  overflow-x: auto;
+  padding: 14px 0 0;
+  scrollbar-width: none;
+}
+.category-nav::-webkit-scrollbar {
+  display: none;
+}
+.category-nav button {
+  flex: 0 0 auto;
+  border: 1px solid #dedbd4;
+  border-radius: 18px;
+  background: transparent;
+  color: #6e7069;
+  padding: 7px 13px;
+  font-size: 11px;
+  cursor: pointer;
+}
+.category-nav button.active {
+  border-color: #292a25;
+  background: #292a25;
+  color: #fff;
+}
 .live-dot {
   display: inline-block;
   margin-left: 5px;
