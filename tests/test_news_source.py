@@ -20,6 +20,7 @@ class FakeResponse:
 def test_fetch_headlines_normalizes_attribution_and_caches(monkeypatch):
     news_source.clear_cache()
     monkeypatch.setattr(news_source, "API_KEY", "local-test-key")
+    monkeypatch.setattr(news_source, "_request_gdelt", lambda _category: [])
     calls = []
     monkeypatch.setattr(news_source, "urlopen", lambda *_args, **_kwargs: (
         calls.append(True) or FakeResponse({"articles": [
@@ -44,9 +45,11 @@ def test_fetch_headlines_normalizes_attribution_and_caches(monkeypatch):
     news_source.clear_cache()
 
 
-def test_news_source_without_key_uses_demo_mode(monkeypatch):
+def test_news_source_without_key_and_live_headlines_reports_unavailable(monkeypatch):
     monkeypatch.setattr(news_source, "API_KEY", "")
-    assert news_source.fetch_headlines("general") == ([], "demo")
+    monkeypatch.setattr(news_source, "FREENEWSAPI_KEY", "")
+    monkeypatch.setattr(news_source, "_request_sources", lambda _category: [])
+    assert news_source.fetch_headlines("general") == ([], "unavailable")
 
 
 def test_general_headline_categories_use_whole_words():

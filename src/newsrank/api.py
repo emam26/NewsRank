@@ -15,7 +15,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
 from .recommender import load_catalog, rank_articles
-from .news_source import API_KEY, FREENEWSAPI_KEY, fetch_headlines
+from .news_source import fetch_headlines
 
 ROOT = Path(__file__).resolve().parents[2]
 DB_PATH = Path(os.getenv("NEWSRANK_DB_PATH", ROOT / "data" / "newsrank.db"))
@@ -139,27 +139,25 @@ def feed(profile_id: str = "technology", tab: str = Query("for-you", pattern="^(
     candidates, state = fetch_headlines(category)
     if candidates:
         source_mode = "live_cached" if state == "stale" else "live"
-        provider = candidates[0].get("provider_name", "News provider")
-        if tab == "trending" and provider == "GNews":
-            source_message = "GNews top headlines use Google News rankings; they are not NewsRank reader-click popularity."
+        providers = list(dict.fromkeys(item.get("provider_name", "News provider") for item in candidates))
+        provider_label = ", ".join(providers)
+        if tab == "trending" and providers == ["GNews"]:
+            source_message = "GNews headlines use Google News rankings; this view is not ranked by NewsRank reader clicks."
+        elif tab == "trending" and "GNews" in providers:
+            source_message = f"Live headlines from {provider_label}. GNews's order uses Google News rankings; this is not NewsRank reader-click popularity."
         elif tab == "trending":
-            source_message = f"{provider} headlines from multiple publishers. This view is not ranked by NewsRank reader clicks."
+            source_message = f"Live headlines from {provider_label}. This view is not ranked by NewsRank reader clicks."
         else:
-            source_message = f"{provider} {category} headlines from multiple publishers. Clicks update this local profile's ranking."
+            source_message = f"Live {category} headlines from {provider_label}. Clicks update this local profile's ranking."
         if source_mode == "live_cached":
-            source_message = f"{provider} is temporarily unavailable; showing the last cached publisher headlines."
+            source_message = f"Live sources are temporarily unavailable; showing the last cached headlines from {provider_label}."
     else:
         candidates = ARTICLES
         source_mode = "demo" if state == "demo" else "unavailable"
         if state == "unavailable":
-            if FREENEWSAPI_KEY and not API_KEY:
-                source_message = "FreeNewsApi.io is unavailable; showing the original sample stories."
-            elif FREENEWSAPI_KEY and API_KEY:
-                source_message = "GNews and FreeNewsApi.io are unavailable; showing the original sample stories."
-            else:
-                source_message = "GNews is unavailable; showing the original sample stories."
+            source_message = "Live news sources are unavailable; showing the original sample stories."
         else:
-            source_message = "Showing original sample stories. Add GNEWS_API_KEY or FREENEWSAPI_KEY to your local .env for publisher headlines."
+            source_message = "Showing original sample stories. GDELT is enabled by default; add news provider keys or RSS feed URLs to your local .env for more sources."
 
     history_articles = []
     for row in rows:

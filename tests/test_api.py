@@ -51,5 +51,5 @@ def test_provider_failure_is_reported_with_sample_fallback(tmp_path, monkeypatch
     feed = api.feed(profile_id="new", tab="for-you", limit=10)
 
     assert feed["source_mode"] == "unavailable"
-    assert "GNews is unavailable" in feed["source_message"]
+    assert "Live news sources are unavailable" in feed["source_message"]
     assert feed["articles"][0]["id"] in {article["id"] for article in api.ARTICLES}

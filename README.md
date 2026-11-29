@@ -1,13 +1,14 @@
 # NewsRank
 
-NewsRank is a small personalized news feed built around one measurable question: **does adding reader history improve the order of clicked stories over a popularity baseline?** With a local GNews API key, the feed shows real publisher headlines from many outlets and links back to each publisher. FreeNewsApi.io is an optional backup when GNews is not configured or unavailable. Without a working provider key, NewsRank clearly marks and shows original sample stories. Publisher sourcing does not mean independent fact-checking.
+NewsRank is a small personalized news feed built around one measurable question: **does adding reader history improve the order of clicked stories over a popularity baseline?** It collects headline metadata from GDELT, optional publisher RSS feeds, and GNews when configured. FreeNewsApi.io can provide backup headlines when GNews is not configured or unavailable. The feed links to publishers; none of these sources independently verifies story claims. If all live sources are unavailable, NewsRank clearly marks and shows original sample stories.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
     UI[React + TypeScript feed] -->|profile, tab, clicks| API[FastAPI]
-    API -->|cached headlines; backup on failure| NEWS[GNews / optional FreeNewsApi.io]
+    API -->|cached metadata| NEWS[GDELT + optional RSS + GNews]
+    NEWS -->|FreeNewsApi backup if GNews is unavailable| API
     NEWS -->|publisher title, URL, source and date| API
     API --> FEAT[src/newsrank/features.py]
     API --> DB[(Local SQLite clicks)]
@@ -19,7 +20,7 @@ flowchart LR
     REPORT --> API
 ```
 
-Technology, sports, and new-reader profiles request matching categories. Clicks are saved locally and rerank the current headline set using text similarity and category interest. This is a small content based recommender, not a model trained on your personal data. The trained LambdaRank model is for the separate offline MIND evaluation and is not applied to live headlines, whose popularity features have not been validated against MIND. Demo stories can use that model when `artifacts/ranker.joblib` exists; otherwise they use a small deterministic score. When GNews is configured, **Trending** uses GNews top headlines and Google News rankings; FreeNewsApi is used only as a backup, not merged into the GNews results.
+Technology, sports, and new-reader profiles request matching categories. Clicks are saved locally and rerank the current headline set using text similarity and category interest. This is a small content based recommender, not a model trained on your personal data. The trained LambdaRank model is for the separate offline MIND evaluation and is not applied to live headlines, whose popularity features have not been validated against MIND. Demo stories can use that model when `artifacts/ranker.joblib` exists; otherwise they use a small deterministic score. **Trending** preserves source order; it is not a NewsRank popularity measure. GNews ordering reflects Google News rankings when GNews is enabled.
 
 ## Run the demo
 
@@ -27,13 +28,17 @@ Requires Python 3.10+ and Node.js 20.19+ (or 22.12+).
 
 ### API
 
-From the repository root, in PowerShell. To use current publisher headlines, create a GNews account and save its key only in your local `.env` file. Its free plan is non-commercial, allows 100 requests/day and up to 10 articles/request, and delays articles by 12 hours. The server caches each category for an hour. Optionally, create a FreeNewsApi.io key and add it as a backup; its current free limit is 5,000 requests/day at 2 requests/second. NewsRank uses that provider only when GNews is missing or unavailable, and retrieves article details only to obtain the original publisher URL and metadata. It does not display or save the returned full article body. See [GNews pricing](https://gnews.io/pricing), the [GNews top-headlines API](https://docs.gnews.io/endpoints/top-headlines-endpoint), [FreeNewsApi.io docs](https://freenewsapi.io/docs/), and [FreeNewsApi.io terms](https://freenewsapi.io/terms.php).
+From the repository root, in PowerShell. GDELT is used for headline discovery without an API key. The server caches combined results for an hour and keeps a shorter stale fallback. To add GNews, create an account and save its key only in your local `.env`; its free plan is non-commercial, allows 100 requests/day and up to 10 articles/request, and delays articles by 12 hours. Optionally, add a FreeNewsApi.io key as a backup; its current free limit is 5,000 requests/day at 2 requests/second. You can also add up to three RSS feed URLs for each category. Only headline metadata is read from RSS; descriptions and article bodies are discarded. GDELT and RSS metadata do not grant rights to republish publisher content, so use feeds according to their terms and keep this local demo until you review the rights for public deployment. See the [GDELT DOC API](https://blog.gdeltproject.org/gdelt-doc-2-0-api-debuts/), [GNews pricing](https://gnews.io/pricing), the [GNews top-headlines API](https://docs.gnews.io/endpoints/top-headlines-endpoint), [FreeNewsApi.io docs](https://freenewsapi.io/docs/), and [FreeNewsApi.io terms](https://freenewsapi.io/terms.php).
 
 ```powershell
 notepad .env
 # Add either or both lines in Notepad, replacing placeholders with your private keys:
 # GNEWS_API_KEY=your-private-key
 # FREENEWSAPI_KEY=your-private-key
+# Optional: comma-separated HTTPS feed URLs, up to three per category:
+# NEWS_RSS_GENERAL=https://publisher.example/world/rss
+# NEWS_RSS_TECHNOLOGY=https://publisher.example/technology/rss
+# NEWS_RSS_SPORTS=https://publisher.example/sports/rss
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install -r requirements.txt
@@ -41,7 +46,7 @@ python -m pip install -e .
 uvicorn newsrank.api:app --reload --app-dir src --env-file .env
 ```
 
-Keep `.env` local; it is ignored by Git. The frontend never receives either key. Without a key, NewsRank uses the clearly labeled original sample catalog. Cards show provider images when available, with original artwork as a fallback; they also show the publisher and date and link to the original story. NewsRank does not verify the claims in linked stories. FreeNewsApi.io does not guarantee freshness or uptime, and its terms leave article rights with publishers; attribution is recommended and full-article republication is prohibited. Keep this a local demo and review provider and publisher terms before public deployment.
+Keep `.env` local; it is ignored by Git. The frontend never receives provider keys. GDELT and RSS cards use NewsRank's original artwork; cards show the publisher and date and link to the original story. NewsRank does not verify claims in linked stories. FreeNewsApi.io does not guarantee freshness or uptime, and its terms leave article rights with publishers; attribution is recommended and full-article republication is prohibited. Keep this a local demo and review provider and publisher terms before public deployment.
 
 ### Frontend
 
@@ -60,7 +65,7 @@ Open the local URL Vite prints (normally `http://127.0.0.1:5173`). The API is at
 1. Open **For You** as **Technology reader**, then switch to **Sports reader**. The source category and seeded demo history produce different feeds.
 2. Open a publisher headline. NewsRank records that profile's click locally and offers a link to the original article; the feed refreshes behind the panel.
 3. Switch to **New reader**. With no click history, it shows general headlines from the configured provider.
-4. Choose **Trending** to see the current provider headlines. GNews's order comes from Google News rankings; neither provider measures NewsRank reader-click popularity.
+4. Choose **Trending** to see the current provider headlines. GNews's ordering comes from Google News rankings; this feed does not measure NewsRank reader-click popularity.
 5. Scroll to **Model results**. It reports no evaluation until the local MIND pipeline creates measured results.
 
 Technology and sports start with seeded sample interactions, not real user data. Clicks are local. Sample stories are original demo copy and are separate from live sources and MIND.
