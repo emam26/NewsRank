@@ -43,7 +43,7 @@ python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install -r requirements.txt
 python -m pip install -e .
-uvicorn newsrank.api:app --reload --app-dir src --env-file .env
+uvicorn newsrank.api:app --reload --app-dir src --port 8001 --env-file .env
 ```
 
 Keep `.env` local; it is ignored by Git. The frontend never receives provider keys. GDELT and RSS cards use NewsRank's original artwork; cards show the publisher and date and link to the original story. NewsRank does not verify claims in linked stories. FreeNewsApi.io does not guarantee freshness or uptime, and its terms leave article rights with publishers; attribution is recommended and full-article republication is prohibited. Keep this a local demo and review provider and publisher terms before public deployment.
@@ -58,7 +58,7 @@ npm install
 npm run dev
 ```
 
-Open the local URL Vite prints (normally `http://127.0.0.1:5173`). The API is at `http://127.0.0.1:8000`; `/docs` lists its endpoints. Local SQLite interactions and request logs are written beneath `data/` and are git-ignored.
+Open NewsRank at `http://127.0.0.1:5174`. Its Vite server uses this fixed port and exits with an error if the port is already occupied, instead of silently switching to another project's port. NewsRank's API uses `http://127.0.0.1:8001` so it does not collide with RoadInspect on port 8000; `/docs` lists the API endpoints. Local SQLite interactions and request logs are written beneath `data/` and are git-ignored.
 
 ## Two-minute demo walkthrough
 

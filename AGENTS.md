@@ -8,6 +8,7 @@ Build a small, interview-ready news recommender. The demo feed uses original sam
 
 - Python package: `src/newsrank`; FastAPI serves the demo and reads local SQLite state.
 - React + TypeScript client: `frontend/`.
+- Local development uses frontend `127.0.0.1:5174` and API `127.0.0.1:8001` to avoid colliding with the user's RoadInspect app on ports 5173 and 8000; keep Vite config, API default, CORS, README, and load-test default aligned.
 - Shared candidate features live in `src/newsrank/features.py` and are used by offline ranking and serving.
 - MIND files, SQLite state, trained models, and generated results stay under ignored `data/` or `artifacts/` paths.
 - MIND data requires the user's acceptance of Microsoft's research license terms. Do not accept those terms on the user's behalf.

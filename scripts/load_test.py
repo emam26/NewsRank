@@ -32,7 +32,7 @@ def percentile(values: list[float], fraction: float) -> float | None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Measure the local NewsRank feed API using concurrent GET requests.")
-    parser.add_argument("--base-url", default="http://127.0.0.1:8000")
+    parser.add_argument("--base-url", default="http://127.0.0.1:8001")
     parser.add_argument("--profile", default="technology")
     parser.add_argument("--requests", type=int, default=200)
     parser.add_argument("--concurrency", type=int, default=10)
