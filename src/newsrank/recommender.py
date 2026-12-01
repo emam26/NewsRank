@@ -1,17 +1,23 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from collections import Counter
 from functools import lru_cache
 from pathlib import Path
 
-import joblib
 import numpy as np
 
-from .features import article_text, batch_candidate_features, make_vectorizer, rank_score
+from .features import FEATURE_CONTRACT_VERSION, FEATURE_NAMES, article_text, batch_candidate_features, make_vectorizer, rank_score
 
 ROOT = Path(__file__).resolve().parents[2]
-MODEL_PATH = ROOT / "artifacts" / "ranker.joblib"
+MODEL_PATH = ROOT / "artifacts" / "ranker.txt"
+MODEL_MANIFEST_PATH = ROOT / "artifacts" / "ranker_manifest.json"
+_MODEL_LOAD_STATE = {"status": "not_checked", "reason": None, "artifact_id": None}
+
+
+class ArtifactError(ValueError):
+    pass
 
 
 def load_catalog() -> list[dict]:
@@ -20,12 +26,50 @@ def load_catalog() -> list[dict]:
 
 @lru_cache(maxsize=1)
 def _load_ranker():
-    if not MODEL_PATH.exists():
+    if str(_MODEL_LOAD_STATE.get("reason", "")).startswith("prediction_error:"):
+        return None
+    _MODEL_LOAD_STATE.update(status="missing", reason="artifact_missing")
+    if not MODEL_PATH.is_file() or not MODEL_MANIFEST_PATH.is_file():
         return None
     try:
-        return joblib.load(MODEL_PATH)
-    except Exception:
+        manifest = json.loads(MODEL_MANIFEST_PATH.read_text(encoding="utf-8"))
+        if manifest.get("schema_version") != 1 or manifest.get("format") != "lightgbm_text" or manifest.get("model_file") != MODEL_PATH.name:
+            raise ArtifactError("unsupported_manifest")
+        if manifest.get("feature_contract_version") != FEATURE_CONTRACT_VERSION:
+            raise ArtifactError("feature_contract_mismatch")
+        if manifest.get("features") != list(FEATURE_NAMES):
+            raise ArtifactError("feature_schema_mismatch")
+        digest = hashlib.sha256(MODEL_PATH.read_bytes()).hexdigest()
+        if digest != manifest.get("sha256") or digest != manifest.get("artifact_id"):
+            raise ArtifactError("artifact_checksum_mismatch")
+        from lightgbm import Booster
+
+        model = Booster(model_file=str(MODEL_PATH))
+        if model.num_feature() != len(FEATURE_NAMES):
+            raise ArtifactError("artifact_feature_count_mismatch")
+        _MODEL_LOAD_STATE.update(status="loaded", reason=None, artifact_id=digest)
+        return model
+    except ArtifactError as exc:
+        _MODEL_LOAD_STATE.update(status="invalid", reason=str(exc), artifact_id=None)
         return None
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        _MODEL_LOAD_STATE.update(status="invalid", reason=f"load_error:{type(exc).__name__}", artifact_id=None)
+        return None
+    except Exception as exc:
+        _MODEL_LOAD_STATE.update(status="invalid", reason=f"load_error:{type(exc).__name__}", artifact_id=None)
+        return None
+
+
+def get_ranker_status() -> dict:
+    """Load and report the validated local artifact state without unpickling files."""
+    _load_ranker()
+    return {
+        **_MODEL_LOAD_STATE,
+        "artifact": MODEL_PATH.name,
+        "feature_contract_version": FEATURE_CONTRACT_VERSION,
+        "live_ranker_enabled": False,
+        "live_ranker_reason": "live-domain qualification has not been completed",
+    }
 
 
 def rank_articles(
@@ -37,6 +81,8 @@ def rank_articles(
     preserve_source_order: bool = False,
     use_ranker: bool = True,
 ) -> list[dict]:
+    if not articles or limit <= 0:
+        return []
     all_articles = list({article["id"]: article for article in [*(history_articles or []), *articles]}.values())
     by_id = {article["id"]: article for article in all_articles}
     vectorizer, rows = make_vectorizer(all_articles)
@@ -53,7 +99,12 @@ def rank_articles(
     else:
         features = batch_candidate_features(articles, history, popularity, by_id, vectorizer, rows, matrix)
         ranker = _load_ranker() if use_ranker else None
-        scores = ranker.predict(np.asarray(features, dtype=float)) if ranker is not None else [rank_score(row) for row in features]
+        try:
+            scores = ranker.predict(np.asarray(features, dtype=float)) if ranker is not None else [rank_score(row) for row in features]
+        except Exception as exc:
+            _MODEL_LOAD_STATE.update(status="invalid", reason=f"prediction_error:{type(exc).__name__}")
+            _load_ranker.cache_clear()
+            scores = [rank_score(row) for row in features]
         scored = [({**article, "reason": _reason(features[index], article, live=bool(article.get("url")))}, float(scores[index]))
                   for index, article in enumerate(articles)]
     scored.sort(key=lambda pair: (pair[1], pair[0]["id"]), reverse=True)

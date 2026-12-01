@@ -7,12 +7,12 @@ import importlib.metadata
 import json
 import math
 import platform
+import subprocess
 import zipfile
 from collections import Counter, deque
 from datetime import timedelta
 from pathlib import Path
 
-import joblib
 import numpy as np
 import pandas as pd
 import pyarrow as pa
@@ -20,7 +20,7 @@ import pyarrow.parquet as pq
 from lightgbm import LGBMRanker
 from sklearn.feature_extraction.text import HashingVectorizer
 
-from .features import FEATURE_NAMES, article_text, batch_candidate_features
+from .features import FEATURE_CONTRACT, FEATURE_CONTRACT_VERSION, FEATURE_NAMES, article_text, batch_candidate_features
 from .metrics import evaluate
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -226,15 +226,30 @@ def _score(groups, model, feature_index: int | None = None, cold: bool = False):
     return evaluate(groups, scorer)
 
 
-def _digest(paths: list[Path]) -> dict:
+def _digest(paths: list[Path], relative_to: Path = DATA) -> dict:
     result = {}
     for path in paths:
         sha = hashlib.sha256()
         with path.open("rb") as stream:
             for chunk in iter(lambda: stream.read(1024 * 1024), b""):
                 sha.update(chunk)
-        result[path.name] = sha.hexdigest()
+        try:
+            name = path.resolve().relative_to(relative_to.resolve()).as_posix()
+        except ValueError:
+            name = path.as_posix()
+        result[name] = {"sha256": sha.hexdigest(), "size_bytes": path.stat().st_size}
     return result
+
+
+def _git_provenance() -> dict:
+    try:
+        commit = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"], check=True,
+                                capture_output=True, text=True).stdout.strip()
+        dirty = bool(subprocess.run(["git", "-C", str(ROOT), "status", "--porcelain"], check=True,
+                                    capture_output=True, text=True).stdout.strip())
+        return {"commit": commit, "working_tree_clean": not dirty}
+    except (OSError, subprocess.CalledProcessError):
+        return {"commit": None, "working_tree_clean": None}
 
 
 def run() -> dict:
@@ -299,6 +314,8 @@ def run() -> dict:
         "evidence_type": "offline impression replay; not an online user study",
         "software_versions": software_versions,
         "split_boundaries": split_info,
+        "feature_contract": FEATURE_CONTRACT,
+        "feature_contract_version": FEATURE_CONTRACT_VERSION,
         "feature_config": {"recent_popularity_hours": 24, "text_hash_dimensions": 2**18,
                            "text_idf": "updated from articles in strictly earlier impressions",
                            "timestamp_ties": "score the whole timestamp batch before updating replay state"},
@@ -331,16 +348,41 @@ def run() -> dict:
     }
     output = DATA / "results"
     output.mkdir(parents=True, exist_ok=True)
-    (DATA / "processed" / "v1" / "splits.json").write_text(json.dumps(split_info, indent=2), encoding="utf-8")
     raw_paths = [DATA / "raw" / split / name for split in ("train", "validation") for name in ("news.tsv", "behaviors.tsv")]
-    results["data_version"] = {"sha256": _digest(raw_paths), "train_news": len(train_news), "all_news": len(all_news),
-                               "history_article_ids_missing_metadata": missing_history_metadata}
-    (output / "evaluation.json").write_text(json.dumps(results, indent=2), encoding="utf-8")
+    input_hashes = _digest(raw_paths)
     artifact_dir = ROOT / "artifacts"
     artifact_dir.mkdir(exist_ok=True)
-    joblib.dump(final_model, artifact_dir / "ranker.joblib")
-    final_model.booster_.save_model(str(artifact_dir / "ranker.txt"))
+    model_path = artifact_dir / "ranker.txt"
+    final_model.booster_.save_model(str(model_path))
     (artifact_dir / "ranker_features.json").write_text(json.dumps(list(FEATURE_NAMES), indent=2), encoding="utf-8")
+    model_sha256 = hashlib.sha256(model_path.read_bytes()).hexdigest()
+    provenance = _git_provenance()
+    manifest = {
+        "schema_version": 1,
+        "artifact_id": model_sha256,
+        "format": "lightgbm_text",
+        "model_file": model_path.name,
+        "sha256": model_sha256,
+        "dataset": "MIND-small",
+        "feature_contract_version": FEATURE_CONTRACT_VERSION,
+        "features": list(FEATURE_NAMES),
+        "scope": "offline MIND-small replay and local demo only",
+        "live_ranker_qualified": False,
+        "code_commit": provenance["commit"],
+        "input_sha256": input_hashes,
+        "split_boundaries": split_info,
+    }
+    (artifact_dir / "ranker_manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    results["provenance"] = provenance
+    results["data_version"] = {
+        "sha256": input_hashes,
+        "schema": {"news_columns": NEWS_COLUMNS, "behavior_columns": BEHAVIOR_COLUMNS},
+        "train_news": len(train_news), "all_news": len(all_news),
+        "history_article_ids_missing_metadata": missing_history_metadata,
+    }
+    results["artifact"] = {"id": model_sha256, "format": "lightgbm_text", "manifest": "artifacts/ranker_manifest.json"}
+    (DATA / "processed" / "v1" / "splits.json").write_text(json.dumps(split_info, indent=2), encoding="utf-8")
+    (output / "evaluation.json").write_text(json.dumps(results, indent=2), encoding="utf-8")
     return results
 
 

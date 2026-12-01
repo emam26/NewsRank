@@ -63,3 +63,23 @@ def test_retrieval_sample_never_exceeds_its_cap():
     assert len(selected) == 1000
     assert min(selected) == 0
     assert max(selected) == 1499
+
+
+def test_input_hashes_keep_split_qualified_names(tmp_path):
+    root = tmp_path / "data"
+    paths = []
+    for split in ("train", "validation"):
+        folder = root / "raw" / split
+        folder.mkdir(parents=True)
+        for name in ("news.tsv", "behaviors.tsv"):
+            path = folder / name
+            path.write_text(f"{split}:{name}", encoding="utf-8")
+            paths.append(path)
+
+    hashes = pipeline._digest(paths, relative_to=root)
+
+    assert set(hashes) == {
+        "raw/train/news.tsv", "raw/train/behaviors.tsv",
+        "raw/validation/news.tsv", "raw/validation/behaviors.tsv",
+    }
+    assert all(len(item["sha256"]) == 64 and item["size_bytes"] > 0 for item in hashes.values())

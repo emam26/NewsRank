@@ -6,11 +6,11 @@ NewsRank is a small personalized news feed built around one measurable question:
 
 ```mermaid
 flowchart LR
-    UI[React + TypeScript feed] -->|profile, tab, clicks| API[FastAPI]
+    UI[React + TypeScript reader and Studio] -->|profile, feed, typed events| API[FastAPI]
     API -->|cached metadata| NEWS[FreeNewsApi if configured + GDELT + optional RSS/GNews]
     NEWS -->|publisher title, URL, source and date| API
     API --> FEAT[src/newsrank/features.py]
-    API --> DB[(Local SQLite clicks)]
+    API --> DB[(Local SQLite profiles, impressions, events)]
     TSV[MIND-small TSV files] --> INGEST[Validate + versioned Parquet]
     INGEST --> REPLAY[Chronological impression replay]
     REPLAY --> FEAT
@@ -19,7 +19,7 @@ flowchart LR
     REPORT --> API
 ```
 
-Choose any category in the horizontal category row; the reader profile remains separate and supplies the click history used for personalization. Clicks are saved locally and rerank the current category's headlines using text similarity and category interest. This is a small content based recommender, not a model trained on your personal data. The trained LambdaRank model is for the separate offline MIND evaluation and is not applied to live headlines, whose popularity features have not been validated against MIND. Demo stories can use that model when `artifacts/ranker.joblib` exists; otherwise they use a small deterministic score. **Trending** preserves source order; it is not a NewsRank popularity measure. GNews headlines retain Google News ordering within that provider's results.
+Choose a category and a local demo profile to see the feed respond to that profile's interaction history. The API records each feed response and the ordered stories it returned; it does not verify that every story was visible in the viewport. Preview openings and publisher-link clicks are separate events, and neither means a story was read. Seed interactions are identified separately. This is a small content based recommender, not a model trained on personal data. The LambdaRank model is for offline MIND evaluation and the original sample catalog only; it is not applied to live headlines. The native LightGBM model loads only when its local manifest, feature contract, and checksum validate. Live headlines use provider order or the deterministic content heuristic. **Headlines** follows provider ordering; it is not a NewsRank popularity measure. GNews headlines retain Google News ordering within that provider's results.
 
 ## Run the demo
 
@@ -67,7 +67,7 @@ Open NewsRank at `http://127.0.0.1:5174`. Its Vite server uses this fixed port a
 ## Two-minute demo walkthrough
 
 1. Open **For You** as **Technology reader**, then switch to **Sports reader**. The source category and seeded demo history produce different feeds.
-2. Open a publisher headline. NewsRank records that profile's click locally and offers a link to the original article; the feed refreshes behind the panel.
+2. Open a publisher headline. NewsRank records a preview-open event tied to the feed impression. The preview offers a publisher link; following it records a separate publisher-click event. Neither event is treated as proof the article was read.
 3. Switch to **New reader**. With no click history, it shows general headlines from the configured provider.
 4. Choose **Trending** to see the current provider headlines. GNews's ordering comes from Google News rankings; this feed does not measure NewsRank reader-click popularity.
 5. Scroll to **Model results**. It reports no evaluation until the local MIND pipeline creates measured results.
@@ -124,7 +124,9 @@ python scripts/run_pipeline.py
 
 The pipeline validates timestamps, unique IDs, and candidate-to-news joins, then writes versioned Parquet tables to `data/processed/v1/`. It splits the labeled training archive chronologically at an 80/20 boundary between distinct timestamps. All candidates from an impression and every impression sharing a timestamp remain together. The later training portion selects 60 vs. 120 LambdaRank trees; the official labeled MIND-small validation archive is used as the final holdout after settings are frozen.
 
-For every impression, popularity uses clicks from strictly earlier impressions within 24 hours. User history comes from the source's pre-impression `History` field. Text uses a fixed hashing vocabulary; IDF counts update only from articles in strictly earlier impressions, so future article text does not set the historical weights. Article availability in retrieval is a conservative proxy: an article must have appeared in a strictly earlier impression. Validation replay can use clicks from earlier validation impressions, as they would be observed before later requests in an online stream; model parameters stay frozen. Training and validation timestamps are checked for separation before replay.
+For every impression, popularity uses clicks from strictly earlier impressions within 24 hours. User history comes from the source's pre-impression `History` field. Offline text uses a fixed hashing vocabulary; IDF counts update only from articles in strictly earlier impressions, so future article text does not set the historical weights. Article availability in retrieval is a conservative proxy: an article must have appeared in a strictly earlier impression. Validation replay can use clicks from earlier validation impressions, as they would be observed before later requests in an online stream; model parameters stay frozen. Training and validation timestamps are checked for separation before replay.
+
+The feature contract is versioned in `src/newsrank/features.py` and copied into the evaluation report. Offline and online paths now use title-only input. Offline MIND replay uses fixed hashing and point-in-time IDF; online heuristic serving fits TF-IDF to the request catalog, so matching fields do not prove equal feature values. The serving health response validates artifacts, but the learned ranker remains disabled for live publisher headlines until encoder parity and separate live-domain qualification are measured. A fresh MIND run is required after accepting the license to produce scores for this title-only contract.
 
 Generated local files:
 
@@ -132,7 +134,7 @@ Generated local files:
 - `data/processed/v1/ranking_train.parquet` and `ranking_validation.parquet`: one row per shown article, with impression ID, label, and the three historical features.
 - `data/processed/v1/splits.json`: observed time boundaries and group counts.
 - `data/results/evaluation.json`: measured nDCG@10, MRR, deltas vs. popularity, cold-start simulations, unseen-article results, and sampled Recall@100 plus eligibility.
-- `artifacts/ranker.joblib`, `ranker.txt`, and `ranker_features.json`: fitted model and feature names.
+- `artifacts/ranker.txt`, `ranker_features.json`, and `ranker_manifest.json`: native LightGBM model, feature names, artifact checksum, feature contract, data hashes, split boundaries, and code commit.
 
 **Interpretation:** ranking scores are conditional on articles that appeared in logged impressions. They do not establish performance over the whole catalog or causal benefit in a live product. Clicks are implicit feedback. Zero-history results are labeled simulations. Retrieval Recall@100 uses up to 1,000 evenly spaced validation impressions and reports the eligible-click fraction separately. Short-history and unseen-clicked-item slices are descriptive subsets; check their impression counts before interpreting them.
 
@@ -140,7 +142,7 @@ The evaluation output is not committed by default. When you run it locally, the 
 
 **Training is required** to generate the MIND score table and the fitted LambdaRank artifact. The pipeline trains LightGBM on CPU by default; MIND-small is modest enough for this simpler setup. It is WSL-friendly, but you need not configure GPU LightGBM. Run the setup and pipeline commands above from the WSL checkout after the licensed files are available. The files and outputs remain local and git-ignored.
 
-The API loads the ranker when it starts. Restart the API after a training run to switch the live demo from its feature-weighted fallback to the fitted LambdaRank model.
+The API validates and loads the native ranker when first needed. Restart the API after a training run to let it discover the new artifact. It may rank original demo stories when the manifest and feature schema match; the learned model stays disabled for live headlines.
 
 ## Serving and load measurement
 
@@ -160,7 +162,8 @@ Observed local run: **200 requests**, concurrency **10**, client-side p50 **15.8
 - `GET /api/profiles`
 - `GET /api/feed?profile_id=technology&tab=for-you&limit=10`
 - `GET /api/feed?profile_id=new&tab=for-you&limit=10`
-- `POST /api/articles/{article_id}/click` with `{"profile_id":"technology"}`
+- `POST /api/events` with `event_id`, `impression_id` from the feed response, `profile_id`, `article_id`, and `event_type` (`preview_open` or `publisher_click`). Event IDs are idempotent and an event must match an item served to that profile.
+- `POST /api/articles/{article_id}/click` with `{"profile_id":"technology"}` remains as a legacy preview-history route; new clients should use typed events.
 - `GET /api/results`
 - `GET /api/metrics`
 

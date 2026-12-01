@@ -7,6 +7,9 @@ Build a small, interview-ready news recommender. The demo feed uses original sam
 ## Architecture and decisions
 
 - Python package: `src/newsrank`; FastAPI serves the demo and reads local SQLite state.
+- Reader impressions and ordered article metadata are stored in SQLite; typed, idempotent `preview_open` and `publisher_click` events must reference the same profile's impression. Seed and legacy preview history remain identified separately. Opening a preview is not evidence that a story was read.
+- LightGBM artifacts use native text serialization plus a manifest; serving verifies the manifest, feature names/version, and SHA-256 before loading. Health reflects actual validation. The learned ranker stays disabled on live publisher headlines; provider order or the deterministic heuristic is used.
+- Offline MIND and demo serving now share title-only text input, but their encoders and IDF scopes differ and feature parity is not qualified. Keep the live learned-ranker gate closed until feature values are validated on the live domain.
 - React + TypeScript client: `frontend/`.
 - Local development uses frontend `127.0.0.1:5174` and API `127.0.0.1:8001` to avoid colliding with the user's RoadInspect app on ports 5173 and 8000; keep Vite config, API default, CORS, README, and load-test default aligned.
 - Shared candidate features live in `src/newsrank/features.py` and are used by offline ranking and serving.
@@ -25,4 +28,4 @@ For larger independent tasks, use `.agents/skills/orchestrated-engineering/SKILL
 
 ## Validation
 
-The README lists the current setup and verification commands. Record only commands actually run and their observed outcome.
+The README lists the current setup and verification commands. Latest implementation validation: `python -m pytest -q` (24 passed) and `npm run build` from `frontend/` (success). No MIND data, measured evaluation report, or trained artifact was present in this checkout; the user must accept the research terms and provide the dataset before running the offline pipeline. Record only commands actually run and their observed outcome.

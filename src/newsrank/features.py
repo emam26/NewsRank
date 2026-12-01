@@ -11,11 +11,32 @@ from sklearn.feature_extraction.text import HashingVectorizer, TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
 FEATURE_NAMES = ("recent_popularity", "content_similarity", "category_interest")
+FEATURE_CONTRACT_VERSION = "newsrank-title-only-v2"
+FEATURE_CONTRACT = {
+    "version": FEATURE_CONTRACT_VERSION,
+    "features": list(FEATURE_NAMES),
+    "offline_mind": {
+        "text_fields": ["title"],
+        "encoder": "HashingVectorizer with 2^18 dimensions",
+        "idf": "document counts from strictly earlier impressions",
+        "time_semantics": "all impressions with the same timestamp are scored before state updates",
+    },
+    "online_serving": {
+        "text_fields": ["title"],
+        "encoder": "TfidfVectorizer fit on the local sample catalog and history",
+        "idf": "fit to the current local request catalog",
+    },
+    "live_headlines": {
+        "learned_ranker_qualified": False,
+        "reason": "MIND offline results do not establish live publisher-feed benefit",
+    },
+}
 TextVectorizer = TfidfVectorizer | HashingVectorizer
 
 
 def article_text(article: Mapping) -> str:
-    return f"{article.get('title', '')} {article.get('abstract', article.get('summary', ''))}"
+    """Return only the title shared by MIND and publisher headline metadata."""
+    return str(article.get("title", ""))
 
 
 def make_vectorizer(articles: Iterable[Mapping]) -> tuple[TfidfVectorizer, dict[str, int]]:

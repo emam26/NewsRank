@@ -4,6 +4,8 @@ import json
 import os
 import sqlite3
 import time
+from typing import Annotated, Literal
+from uuid import UUID, uuid4
 from collections import deque
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -14,7 +16,8 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
-from .recommender import load_catalog, rank_articles
+from .features import FEATURE_CONTRACT_VERSION
+from .recommender import get_ranker_status, load_catalog, rank_articles
 from .news_source import fetch_headlines
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -44,6 +47,7 @@ def connect() -> sqlite3.Connection:
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     db = sqlite3.connect(DB_PATH, timeout=10)
     db.row_factory = sqlite3.Row
+    db.execute("PRAGMA foreign_keys = ON")
     return db
 
 
@@ -75,21 +79,30 @@ def _live_article(article_id: str) -> dict | None:
 def initialize_db() -> None:
     with connect() as db:
         db.execute("CREATE TABLE IF NOT EXISTS profiles (id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL)")
-        db.execute("CREATE TABLE IF NOT EXISTS clicks (id INTEGER PRIMARY KEY AUTOINCREMENT, profile_id TEXT NOT NULL, article_id TEXT NOT NULL, clicked_at TEXT NOT NULL, article_data TEXT)")
+        db.execute("CREATE TABLE IF NOT EXISTS clicks (id INTEGER PRIMARY KEY AUTOINCREMENT, profile_id TEXT NOT NULL, article_id TEXT NOT NULL, clicked_at TEXT NOT NULL, article_data TEXT, event_type TEXT NOT NULL DEFAULT 'legacy_preview')")
+        db.execute("CREATE TABLE IF NOT EXISTS impressions (id TEXT PRIMARY KEY, profile_id TEXT NOT NULL, created_at TEXT NOT NULL, source_mode TEXT NOT NULL, ranking_mode TEXT NOT NULL)")
+        db.execute("CREATE TABLE IF NOT EXISTS impression_items (impression_id TEXT NOT NULL, article_id TEXT NOT NULL, position INTEGER NOT NULL, article_data TEXT NOT NULL, publisher_link_available INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (impression_id, article_id), FOREIGN KEY (impression_id) REFERENCES impressions(id) ON DELETE CASCADE)")
+        db.execute("CREATE TABLE IF NOT EXISTS events (event_id TEXT PRIMARY KEY, impression_id TEXT NOT NULL, profile_id TEXT NOT NULL, article_id TEXT NOT NULL, event_type TEXT NOT NULL CHECK (event_type IN ('preview_open', 'publisher_click')), created_at TEXT NOT NULL, article_data TEXT NOT NULL, FOREIGN KEY (impression_id, article_id) REFERENCES impression_items(impression_id, article_id) ON DELETE CASCADE)")
+        db.execute("CREATE INDEX IF NOT EXISTS events_profile_time ON events(profile_id, created_at)")
         click_columns = {row[1] for row in db.execute("PRAGMA table_info(clicks)")}
         if "article_data" not in click_columns:
             db.execute("ALTER TABLE clicks ADD COLUMN article_data TEXT")
+        if "event_type" not in click_columns:
+            db.execute("ALTER TABLE clicks ADD COLUMN event_type TEXT NOT NULL DEFAULT 'legacy_preview'")
+        impression_item_columns = {row[1] for row in db.execute("PRAGMA table_info(impression_items)")}
+        if "publisher_link_available" not in impression_item_columns:
+            db.execute("ALTER TABLE impression_items ADD COLUMN publisher_link_available INTEGER NOT NULL DEFAULT 0")
         profiles = [
-            ("technology", "Technology reader", "Starts with technology headlines; clicks shape the feed"),
-            ("sports", "Sports reader", "Starts with sports headlines; clicks shape the feed"),
-            ("new", "New reader", "Starts with general headlines and no click history"),
+            ("technology", "Technology reader", "Starts with technology headlines; story interactions shape the feed"),
+            ("sports", "Sports reader", "Starts with sports headlines; story interactions shape the feed"),
+            ("new", "New reader", "Starts with general headlines and no interaction history"),
         ]
         db.executemany("INSERT OR IGNORE INTO profiles VALUES (?, ?, ?)", profiles)
         db.executemany("UPDATE profiles SET description=? WHERE id=?", [(item[2], item[0]) for item in profiles])
         seeded = db.execute("SELECT COUNT(*) FROM clicks WHERE profile_id IN ('technology','sports')").fetchone()[0]
         if not seeded:
             now = datetime.now(timezone.utc).isoformat()
-            db.executemany("INSERT INTO clicks(profile_id, article_id, clicked_at) VALUES (?, ?, ?)", [
+            db.executemany("INSERT INTO clicks(profile_id, article_id, clicked_at, event_type) VALUES (?, ?, ?, 'seed')", [
                 ("technology", item, now) for item in ("tech-01", "tech-02", "tech-03")
             ] + [
                 ("sports", item, now) for item in ("sports-01", "sports-02", "sports-03")
@@ -99,46 +112,70 @@ def initialize_db() -> None:
 @app.middleware("http")
 async def record_request(request: Request, call_next):
     started = time.perf_counter()
+    status_code = 500
     try:
         response = await call_next(request)
+        status_code = response.status_code
         return response
     finally:
         elapsed = (time.perf_counter() - started) * 1000
         with metrics_lock:
             latencies.append(elapsed)
-        METRICS_PATH.parent.mkdir(parents=True, exist_ok=True)
-        with METRICS_PATH.open("a", encoding="utf-8") as out:
-            out.write(json.dumps({"time": datetime.now(timezone.utc).isoformat(), "path": request.url.path, "latency_ms": round(elapsed, 3)}) + "\n")
+        try:
+            METRICS_PATH.parent.mkdir(parents=True, exist_ok=True)
+            with METRICS_PATH.open("a", encoding="utf-8") as out:
+                out.write(json.dumps({"time": datetime.now(timezone.utc).isoformat(), "path": request.url.path,
+                                      "status_code": status_code, "latency_ms": round(elapsed, 3)}) + "\n")
+        except OSError:
+            pass
 
 
 class ClickRequest(BaseModel):
     profile_id: str
 
 
+class EventRequest(BaseModel):
+    event_id: UUID
+    impression_id: UUID
+    profile_id: str
+    article_id: str
+    event_type: Literal["preview_open", "publisher_click"]
+
+
 @app.get("/api/health")
 def health():
-    return {"status": "ok", "model_loaded": (ROOT / "artifacts" / "ranker.joblib").exists()}
+    model = get_ranker_status()
+    return {
+        "status": "ok",
+        "readiness": "ready",
+        "model_loaded": model["status"] == "loaded",
+        "model": model,
+        "live_ranker_enabled": False,
+        "feature_contract_version": FEATURE_CONTRACT_VERSION,
+    }
 
 
 @app.get("/api/profiles")
 def profiles():
     with connect() as db:
-        rows = db.execute("SELECT p.id, p.name, p.description, COUNT(c.id) AS history_count FROM profiles p LEFT JOIN clicks c ON c.profile_id=p.id GROUP BY p.id ORDER BY CASE p.id WHEN 'technology' THEN 1 WHEN 'sports' THEN 2 ELSE 3 END").fetchall()
+        rows = db.execute("SELECT p.id, p.name, p.description, (SELECT COUNT(*) FROM clicks c WHERE c.profile_id=p.id) + (SELECT COUNT(*) FROM events e WHERE e.profile_id=p.id) AS history_count FROM profiles p ORDER BY CASE p.id WHEN 'technology' THEN 1 WHEN 'sports' THEN 2 ELSE 3 END").fetchall()
     return [dict(row) for row in rows]
 
 
 @app.get("/api/feed")
 def feed(
     profile_id: str = "technology",
-    tab: str = Query("for-you", pattern="^(for-you|trending)$"),
-    limit: int = Query(10, ge=1, le=20),
-    category: str = Query("personalized", pattern="^(personalized|all|world|business|technology|science|health|sports|entertainment)$"),
+    tab: Annotated[str, Query(pattern="^(for-you|trending)$")] = "for-you",
+    limit: Annotated[int, Query(ge=1, le=20)] = 10,
+    category: Annotated[str, Query(pattern="^(personalized|all|world|business|technology|science|health|sports|entertainment)$")] = "personalized",
 ):
     with connect() as db:
         profile = db.execute("SELECT id FROM profiles WHERE id=?", (profile_id,)).fetchone()
         if profile is None:
             raise HTTPException(status_code=404, detail="Profile not found")
-        rows = db.execute("SELECT article_id, article_data FROM clicks WHERE profile_id=? ORDER BY id DESC LIMIT 100", (profile_id,)).fetchall()
+        legacy_rows = db.execute("SELECT article_id, article_data, clicked_at AS happened_at FROM clicks WHERE profile_id=? ORDER BY id DESC LIMIT 100", (profile_id,)).fetchall()
+        event_rows = db.execute("SELECT article_id, article_data, created_at AS happened_at FROM events WHERE profile_id=? AND event_type IN ('preview_open', 'publisher_click') ORDER BY created_at DESC LIMIT 100", (profile_id,)).fetchall()
+        rows = sorted([*legacy_rows, *event_rows], key=lambda row: row["happened_at"], reverse=True)[:100]
 
     if category == "personalized":
         news_category = "general" if tab == "trending" or profile_id == "new" else profile_id
@@ -157,7 +194,7 @@ def feed(
         elif tab == "trending":
             source_message = f"Live headlines from {provider_label}. This view is not ranked by NewsRank reader clicks."
         else:
-            source_message = f"Live {category_label} from {provider_label}. Clicks update this local profile's ranking."
+            source_message = f"Live {category_label} from {provider_label}. Preview openings and publisher clicks update this local profile's ranking."
         if source_mode == "live_cached":
             source_message = f"Live sources are temporarily unavailable; showing the last cached headlines from {provider_label}."
     else:
@@ -192,6 +229,7 @@ def feed(
     is_live = source_mode in {"live", "live_cached"}
     if is_live:
         _remember_live_articles(candidates)
+    should_use_ranker = not is_live and bool(history) and tab != "trending"
     stories = rank_articles(
         candidates,
         history,
@@ -201,7 +239,38 @@ def feed(
         preserve_source_order=is_live and (tab == "trending" or not history),
         use_ranker=not is_live,
     )
+    model_status = get_ranker_status() if should_use_ranker else None
+    if is_live and (tab == "trending" or not history):
+        ranking_mode = "provider_order"
+    elif is_live:
+        ranking_mode = "content_heuristic"
+    elif should_use_ranker and model_status["status"] == "loaded":
+        ranking_mode = "lightgbm_demo"
+    elif history and tab != "trending":
+        ranking_mode = "content_heuristic"
+    else:
+        ranking_mode = "sample_popularity"
+    ranker_fallback = bool(should_use_ranker and model_status["status"] != "loaded")
+    fallback_reason = None
+    if is_live and tab != "trending" and history:
+        fallback_reason = "live_domain_qualification_required"
+    elif ranker_fallback:
+        fallback_reason = model_status["reason"]
+    impression_id = str(uuid4())
+    created_at = datetime.now(timezone.utc).isoformat()
+    with connect() as db:
+        db.execute("INSERT INTO impressions(id, profile_id, created_at, source_mode, ranking_mode) VALUES (?, ?, ?, ?, ?)",
+                   (impression_id, profile_id, created_at, source_mode, ranking_mode))
+        db.executemany(
+            "INSERT INTO impression_items(impression_id, article_id, position, article_data, publisher_link_available) VALUES (?, ?, ?, ?, ?)",
+            [(impression_id, item["id"], position,
+              json.dumps({key: item[key] for key in ("id", "title", "category") if key in item}),
+              int(bool(item.get("url"))))
+             for position, item in enumerate(stories, start=1)],
+        )
     return {
+        "impression_id": impression_id,
+        "served_at": created_at,
         "profile_id": profile_id,
         "tab": tab,
         "category": category,
@@ -209,8 +278,40 @@ def feed(
         "fallback": not history or tab == "trending",
         "source_mode": source_mode,
         "source_message": source_message,
+        "ranking_mode": ranking_mode,
+        "ranker_fallback": ranker_fallback,
+        "ranking_fallback_reason": fallback_reason,
+        "feature_contract_version": FEATURE_CONTRACT_VERSION,
         "articles": stories,
     }
+
+
+@app.post("/api/events")
+def record_event(payload: EventRequest):
+    event_id, impression_id = str(payload.event_id), str(payload.impression_id)
+    with connect() as db:
+        previous = db.execute("SELECT impression_id, profile_id, article_id, event_type FROM events WHERE event_id=?", (event_id,)).fetchone()
+        if previous:
+            if (previous["impression_id"], previous["profile_id"], previous["article_id"], previous["event_type"]) != (impression_id, payload.profile_id, payload.article_id, payload.event_type):
+                raise HTTPException(status_code=409, detail="Event ID was already used for a different interaction")
+            return {"ok": True, "duplicate": True, "event_id": event_id}
+        item = db.execute(
+            "SELECT ii.article_data, ii.publisher_link_available FROM impression_items ii JOIN impressions i ON i.id=ii.impression_id WHERE ii.impression_id=? AND ii.article_id=? AND i.profile_id=?",
+            (impression_id, payload.article_id, payload.profile_id),
+        ).fetchone()
+        if not item:
+            raise HTTPException(status_code=404, detail="Article is not part of this profile's impression")
+        if payload.event_type == "publisher_click" and not item["publisher_link_available"]:
+            raise HTTPException(status_code=409, detail="This demo story has no publisher link")
+        profile = db.execute("SELECT id FROM profiles WHERE id=?", (payload.profile_id,)).fetchone()
+        if not profile:
+            raise HTTPException(status_code=404, detail="Profile not found")
+        db.execute(
+            "INSERT INTO events(event_id, impression_id, profile_id, article_id, event_type, created_at, article_data) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (event_id, impression_id, payload.profile_id, payload.article_id, payload.event_type,
+             datetime.now(timezone.utc).isoformat(), item["article_data"]),
+        )
+    return {"ok": True, "duplicate": False, "event_id": event_id}
 
 
 @app.post("/api/articles/{article_id}/click")
@@ -224,7 +325,7 @@ def click(article_id: str, payload: ClickRequest):
         if profile is None:
             raise HTTPException(status_code=404, detail="Profile not found")
         db.execute(
-            "INSERT INTO clicks(profile_id, article_id, clicked_at, article_data) VALUES (?, ?, ?, ?)",
+            "INSERT INTO clicks(profile_id, article_id, clicked_at, article_data, event_type) VALUES (?, ?, ?, ?, 'legacy_preview')",
             (payload.profile_id, article_id, datetime.now(timezone.utc).isoformat(), json.dumps(history_item)),
         )
     return {"ok": True, "article_id": article_id, "profile_id": payload.profile_id}
