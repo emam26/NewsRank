@@ -22,12 +22,13 @@ FREENEWSAPI_KEY = os.getenv("FREENEWSAPI_KEY", "").strip()
 CACHE_SECONDS = 60 * 60
 STALE_SECONDS = 2 * 60 * 60
 ERROR_RETRY_SECONDS = 60
+REQUEST_TIMEOUT_SECONDS = 4
 _cache: dict[str, tuple[float, list[dict]]] = {}
 _retry_after: dict[str, float] = {}
 _cache_lock = Lock()
 _free_request_lock = Lock()
 _free_last_request = 0.0
-FREENEWS_DETAIL_LIMIT = 5
+FREENEWS_DETAIL_LIMIT = 3
 RSS_FEEDS = {
     category: tuple(dict.fromkeys(
         value.strip() for value in os.getenv(f"NEWS_RSS_{category.upper()}", "").split(",") if value.strip()
@@ -119,7 +120,7 @@ def _request_gdelt(category: str) -> list[dict]:
         headers={"Accept": "application/json", "User-Agent": "NewsRank/0.1"},
     )
     try:
-        with urlopen(request, timeout=6) as response:
+        with urlopen(request, timeout=REQUEST_TIMEOUT_SECONDS) as response:
             payload = json.loads(response.read())
     except (URLError, TimeoutError, json.JSONDecodeError) as error:
         raise NewsSourceError("GDELT request failed") from error
@@ -165,7 +166,7 @@ def _request_rss(feed_url: str, category: str) -> list[dict]:
         return []
     request = Request(feed_url, headers={"Accept": "application/rss+xml, application/atom+xml, application/xml", "User-Agent": "NewsRank/0.1"})
     try:
-        with urlopen(request, timeout=6) as response:
+        with urlopen(request, timeout=REQUEST_TIMEOUT_SECONDS) as response:
             body = response.read(1_000_001)
     except (URLError, TimeoutError) as error:
         raise NewsSourceError("RSS request failed") from error
@@ -288,7 +289,7 @@ def _request_headlines(category: str) -> list[dict]:
         headers={"Accept": "application/json", "User-Agent": "NewsRank/0.1"},
     )
     try:
-        with urlopen(request, timeout=10) as response:
+        with urlopen(request, timeout=REQUEST_TIMEOUT_SECONDS) as response:
             payload = json.loads(response.read())
     except (URLError, TimeoutError, json.JSONDecodeError) as error:
         raise NewsSourceError("The news provider request failed") from error
@@ -356,7 +357,7 @@ def _freenews_request(path: str, params: dict[str, str]) -> dict:
             headers={"Accept": "application/json", "User-Agent": "NewsRank/0.1", "x-api-key": FREENEWSAPI_KEY},
         )
         try:
-            with urlopen(request, timeout=10) as response:
+            with urlopen(request, timeout=REQUEST_TIMEOUT_SECONDS) as response:
                 payload = json.loads(response.read())
         except (URLError, TimeoutError, json.JSONDecodeError) as error:
             raise NewsSourceError("FreeNewsApi request failed") from error

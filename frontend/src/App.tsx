@@ -79,6 +79,7 @@ export default function App() {
   const [healthStatus, setHealthStatus] = useState<LoadStatus>('loading')
   const [metricsStatus, setMetricsStatus] = useState<LoadStatus>('loading')
   const [refreshing, setRefreshing] = useState(false)
+  const [refreshingFeed, setRefreshingFeed] = useState(false)
   const [busy, setBusy] = useState(true)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
@@ -90,6 +91,7 @@ export default function App() {
   const dialogRef = useRef<HTMLDialogElement>(null)
   const headingRef = useRef<HTMLHeadingElement>(null)
   const requestCount = useRef(0)
+  const feedRef = useRef<Feed | null>(null)
   const previousRoute = useRef('reader-feed')
 
   const preferences = preferencesByProfile[profileId] || { personalized: true, topics: ['technology'] }
@@ -97,17 +99,18 @@ export default function App() {
   const hidden = hiddenByProfile[profileId] || []
   const profile = profiles.find((item) => item.id === profileId)
   const stories = (feed?.articles || []).filter((story) => !hidden.includes(story.id))
+  feedRef.current = feed
   const isLive = feed?.source_mode === 'live' || feed?.source_mode === 'live_cached'
   const routeKey = workspace === 'studio' ? `studio-${studioPage}` : `reader-${readerPage}`
 
   const loadFeed = useCallback(async (options: { forceRefresh?: boolean; previousIds?: Set<string> } = {}) => {
     const { forceRefresh = false, previousIds = new Set<string>() } = options
     const requestId = ++requestCount.current
-    setBusy(true); setError('')
+    setBusy(!forceRefresh); setRefreshingFeed(forceRefresh); setError('')
     setNotice(forceRefresh ? 'Checking connected news sources for new headlines…' : '')
     const apiTab = tab === 'headlines' || preferencesByProfile[profileId]?.personalized === false ? 'trending' : 'for-you'
     try {
-      const params = new URLSearchParams({ profile_id: profileId, tab: apiTab, category, limit: '10' })
+      const params = new URLSearchParams({ profile_id: profileId, tab: apiTab, category, limit: '20' })
       if (forceRefresh) params.set('refresh', 'true')
       const response = await fetch(`${API}/api/feed?${params}`, { cache: forceRefresh ? 'no-store' : 'default' })
       if (!response.ok) throw new Error('Could not load the feed.')
@@ -126,10 +129,10 @@ export default function App() {
       }
     } catch {
       if (requestId === requestCount.current) {
-        setError('The NewsRank API is not responding. Start the backend and try again.')
-        if (forceRefresh) setNotice('Could not refresh the news sources; the feed was not updated.')
+        if (forceRefresh && feedRef.current) setNotice('Could not refresh the news sources; showing the previous feed.')
+        else setError('The NewsRank API is not responding. Start the backend and try again.')
       }
-    } finally { if (requestId === requestCount.current) setBusy(false) }
+    } finally { if (requestId === requestCount.current) { setBusy(false); setRefreshingFeed(false) } }
   }, [profileId, tab, category, preferencesByProfile])
 
   const loadHistory = useCallback(async () => {
@@ -239,7 +242,7 @@ export default function App() {
             <div><div className="eyebrow">YOUR NEWS EXPERIENCE</div><h1 ref={headingRef} tabIndex={-1}>{pageTitle}</h1>
               <p>{tab === 'headlines' ? 'Browse publisher headlines by topic, with each story linked to its original source.' : 'A quieter, more relevant way to discover stories.'}</p>
             </div>
-            <button className="button secondary refresh-button" onClick={() => void loadFeed({ forceRefresh: true, previousIds: new Set(feed?.articles.map((article) => article.id) || []) })} disabled={busy}><RefreshCw size={16} className={busy ? 'spin' : ''} />{busy ? 'Checking sources…' : 'Refresh feed'}</button>
+            <button className="button secondary refresh-button" onClick={() => void loadFeed({ forceRefresh: true, previousIds: new Set(feed?.articles.map((article) => article.id) || []) })} disabled={busy || refreshingFeed}><RefreshCw size={16} className={busy || refreshingFeed ? 'spin' : ''} />{busy || refreshingFeed ? 'Checking sources…' : 'Refresh feed'}</button>
           </section>
           <CategoryNav category={category} setCategory={setCategory} />
           <SourceBar feed={feed} count={stories.length} personalized={preferences.personalized} />
@@ -271,7 +274,7 @@ export default function App() {
       <header className="dialog-head"><span className="source-badge">{selected.source_name || 'Original sample story'}</span><span>NewsRank preview</span><button className="icon-button" aria-label="Close preview" onClick={() => setSelected(null)}><X size={19} /></button></header>
       <StoryImage story={selected} className="dialog-image" />
       <div className="dialog-content">
-        <div className="story-meta"><strong>{selected.category}</strong><span>·</span><span>{selected.source_name || selected.subcategory || 'Sample story'}</span>{selected.published_at && <><span>·</span><span>{formatDate(selected.published_at)}</span></>}</div>
+        <div className="story-meta"><strong>{selected.category}</strong><span>·</span><span>{selected.source_name || selected.subcategory || 'Sample story'}</span><span>·</span><time title={selected.provider_name === 'GDELT' ? 'First seen by GDELT; shown in your local time' : 'Publisher-reported time; shown in your local time'} dateTime={selected.published_at || undefined}>{formatPublishedAt(selected.published_at, selected.provider_name)}</time></div>
         <h2 id="story-dialog-title">{selected.title}</h2>
         {!selected.source_name && selected.summary && <p className="dialog-summary">{selected.summary}</p>}
         <div className="reason-box"><Sparkles size={17} /><span>{selected.reason || 'From provider top headlines'}. This is a feed explanation, not a model score.</span></div>
@@ -328,7 +331,7 @@ function StoryImage({ story, className = '' }: { story: Story; className?: strin
 
 function LeadStory({ story, live, saved, onOpen, onSave }: { story: Story; live: boolean; saved: boolean; onOpen: () => void; onSave: () => void }) {
   return <article className="lead-card"><StoryImage story={story} className="lead-image" /><div className="lead-copy">
-    <div className="story-meta"><strong>{story.category}</strong><span>·</span><span>{story.source_name || story.subcategory || 'Sample story'}</span>{story.published_at && <><span>·</span><span>{formatDate(story.published_at)}</span></>}</div>
+    <div className="story-meta"><strong>{story.category}</strong><span>·</span><span>{story.source_name || story.subcategory || 'Sample story'}</span><span>·</span><time title={story.provider_name === 'GDELT' ? 'First seen by GDELT; shown in your local time' : 'Publisher-reported time; shown in your local time'} dateTime={story.published_at || undefined}>{formatPublishedAt(story.published_at, story.provider_name)}</time></div>
     <div className="lead-source">{story.source_name ? `FROM ${story.source_name}` : 'ORIGINAL NEWSRANK SAMPLE'}</div>
     <h2>{story.title}</h2><p>{story.source_name ? 'Open the publisher’s original report for details.' : story.summary || (live ? 'Open the publisher’s original report for details.' : 'An original sample story from the NewsRank demo catalog.')}</p>
     <div className="lead-reason"><Sparkles size={16} />{story.reason || (live ? 'Top headline from the news provider' : 'Original sample catalog order')}</div>
@@ -337,7 +340,7 @@ function LeadStory({ story, live, saved, onOpen, onSave }: { story: Story; live:
 }
 
 function StoryRow({ story, live, saved, onOpen, onSave }: { story: Story; live: boolean; saved: boolean; onOpen: () => void; onSave: () => void }) {
-  return <article className="story-row"><button className="row-open" onClick={onOpen} aria-label={`Read preview: ${story.title}`}><StoryImage story={story} className="row-image" /><span className="row-copy"><span className="story-meta"><strong>{story.category}</strong><span>·</span><span>{story.source_name || story.subcategory || 'Sample story'}</span></span><strong className="row-title">{story.title}</strong><span className="row-summary">{story.source_name ? 'Open the publisher’s original report for details.' : story.summary || 'Original sample story from NewsRank.'}</span><span className="row-reason"><Sparkles size={13} />{story.reason || (live ? 'Top headline from the news provider' : 'Original sample catalog order')}</span></span></button><button className="button icon-control row-save" aria-label={saved ? 'Remove saved story' : 'Save story'} aria-pressed={saved} onClick={onSave}><Bookmark size={17} fill={saved ? 'currentColor' : 'none'} /></button></article>
+  return <article className="story-row"><button className="row-open" onClick={onOpen} aria-label={`Read preview: ${story.title}`}><StoryImage story={story} className="row-image" /><span className="row-copy"><span className="story-meta"><strong>{story.category}</strong><span>·</span><span>{story.source_name || story.subcategory || 'Sample story'}</span><span>·</span><time title={story.provider_name === 'GDELT' ? 'First seen by GDELT; shown in your local time' : 'Publisher-reported time; shown in your local time'} dateTime={story.published_at || undefined}>{formatPublishedAt(story.published_at, story.provider_name)}</time></span><strong className="row-title">{story.title}</strong><span className="row-summary">{story.source_name ? 'Open the publisher’s original report for details.' : story.summary || 'Original sample story from NewsRank.'}</span><span className="row-reason"><Sparkles size={13} />{story.reason || (live ? 'Top headline from the news provider' : 'Original sample catalog order')}</span></span></button><button className="button icon-control row-save" aria-label={saved ? 'Remove saved story' : 'Save story'} aria-pressed={saved} onClick={onSave}><Bookmark size={17} fill={saved ? 'currentColor' : 'none'} /></button></article>
 }
 
 function ReaderRail({ profile, profileId, historyCount, savedCount, feed, setPreferences, openStudio }: {
@@ -540,7 +543,16 @@ function studioTitle(page: StudioPage) { return ({ overview: 'Model overview', r
 function studioDescription(page: StudioPage) { return ({ overview: 'Understand the recommendation stack, evidence and next release gates.', ranking: 'Inspect the stages and context behind a feed decision.', evaluations: 'Compare ranking methods on a chronological held-out replay.', sources: 'Keep provider freshness, rights and data versions visible.', serving: 'Track actual readiness, fallback behavior and latency evidence.' })[page] }
 function sourceName(mode?: Feed['source_mode']) { return ({ live: 'Live headlines', live_cached: 'Cached headlines', demo: 'Sample catalog', unavailable: 'Sources unavailable' } as Record<string, string>)[mode || 'unavailable'] }
 function capitalize(value: string) { return value ? value[0].toUpperCase() + value.slice(1) : value }
-function formatDate(value?: string) { if (!value) return 'Recent'; const date = new Date(value); return Number.isNaN(date.getTime()) ? 'Recent' : date.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) }
+function formatPublishedAt(value?: string, provider?: string) {
+  const prefix = provider === 'GDELT' ? 'First seen' : 'Published'
+  if (!value) return `${prefix} time unavailable`
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) return `${prefix} time unavailable`
+  const dateLabel = date.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
+  return /[T ]\d{2}:\d{2}/.test(value)
+    ? `${prefix} ${dateLabel}, ${date.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })}`
+    : `${prefix} ${dateLabel} · time not provided`
+}
 function formatDateTime(value?: string) { if (!value) return 'Date not available'; const date = new Date(value); return Number.isNaN(date.getTime()) ? 'Date not available' : date.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) }
 function eventLabel(value: string) { return value === 'publisher_click' ? 'Publisher link opened' : value === 'preview_open' || value === 'legacy_preview' ? 'Preview opened' : 'Demo seed interaction' }
 function formatMetric(value?: number | null) { return value == null || !Number.isFinite(value) ? '—' : value.toFixed(3) }
