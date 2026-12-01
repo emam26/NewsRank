@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode, type RefObject } from 'react'
 import {
   Activity, ArrowDownRight, ArrowRight, BarChart3, BookOpen,
-  Bookmark, ChevronDown, ChevronRight, Clock3, Cpu, Database,
+  Bookmark, ChevronRight, Clock3, Cpu, Database,
   ExternalLink, Eye, FlaskConical, Home, Info, Layers, LoaderCircle, Menu,
   RefreshCw, ShieldCheck, SlidersHorizontal, Sparkles, X,
 } from 'lucide-react'
@@ -226,7 +226,7 @@ export default function App() {
   return <div className="reader-app">
     <PrototypeNote>LOCAL DEMO · Live headlines · Learned ranker not deployed</PrototypeNote>
     <ReaderHeader tab={tab} setTab={(next) => { setTab(next); setRoute('feed') }} page={readerPage} setRoute={setRoute}
-      profileId={profileId} profiles={profiles} setProfileId={setProfileId} openStudio={() => setWorkspace('studio')} />
+      openStudio={() => setWorkspace('studio')} />
 
     {readerPage === 'preferences' ? <PreferencesPage
       headingRef={headingRef} profile={profile} profileId={profileId} setProfileId={setProfileId} profiles={profiles}
@@ -256,13 +256,11 @@ export default function App() {
               <div className="story-list">{stories.slice(1).map((story) => <StoryRow key={story.id} story={story} saved={saved.some((item) => item.id === story.id)} onOpen={() => void openStory(story)} onSave={() => toggleSaved(story)} />)}</div>
               <div className="feed-footer"><Sparkles size={19} /><div><strong>Your feed adapts to your interactions.</strong><span>Preview openings and publisher clicks update this local profile. Neither means the article was read.</span></div><span>{profile?.history_count || 0} INTERACTIONS <ArrowDownRight size={14} /></span></div>
             </section>
-            <ReaderRail profile={profile} profileId={profileId} historyCount={profile?.history_count || 0} savedCount={saved.length} feed={feed} setPreferences={() => setRoute('preferences')} openStudio={() => setWorkspace('studio')} />
           </div>}
         </> : <LibraryPage
           headingRef={headingRef} libraryTab={libraryTab} setLibraryTab={setLibraryTab} saved={saved} history={history}
-          historyStatus={historyStatus} profile={profile} profileId={profileId} historyCount={profile?.history_count || 0} savedCount={saved.length}
-          feed={feed} onOpen={(story, impressionId) => void openStory(story, impressionId)} onSave={(story) => toggleSaved(story)}
-          setPreferences={() => setRoute('preferences')} openStudio={() => setWorkspace('studio')} setRoute={setRoute}
+          historyStatus={historyStatus} historyCount={profile?.history_count || 0}
+          onOpen={(story, impressionId) => void openStory(story, impressionId)} onSave={(story) => toggleSaved(story)} setRoute={setRoute}
         />}
       </main>
       <ReaderFooter openStudio={() => setWorkspace('studio')} />
@@ -293,9 +291,9 @@ export default function App() {
 
 function PrototypeNote({ children }: { children: string }) { return <div className="prototype-note">{children}</div> }
 
-function ReaderHeader({ tab, setTab, page, setRoute, profileId, profiles, setProfileId, openStudio }: {
+function ReaderHeader({ tab, setTab, page, setRoute, openStudio }: {
   tab: ReaderTab; setTab: (tab: ReaderTab) => void; page: ReaderPage; setRoute: (page: ReaderPage) => void
-  profileId: string; profiles: Profile[]; setProfileId: (id: string) => void; openStudio: () => void
+  openStudio: () => void
 }) {
   return <header className="reader-header"><div className="reader-header-inner">
     <a className="brand" href="#top" onClick={(event) => { event.preventDefault(); setRoute('feed') }}><span className="brand-mark">N</span><span>NewsRank<span className="brand-period">.</span></span></a>
@@ -304,8 +302,7 @@ function ReaderHeader({ tab, setTab, page, setRoute, profileId, profiles, setPro
       <button className={page === 'feed' && tab === 'headlines' ? 'active' : ''} aria-current={page === 'feed' && tab === 'headlines' ? 'page' : undefined} onClick={() => setTab('headlines')}>Headlines</button>
       <button className={page === 'library' ? 'active' : ''} aria-current={page === 'library' ? 'page' : undefined} onClick={() => setRoute('library')}>My library</button>
     </nav>
-    <div className="reader-actions"><label className="sr-only" htmlFor="profile-select">Reading as</label><div className="profile-select"><select id="profile-select" value={profileId} onChange={(event) => setProfileId(event.target.value)}>{profiles.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}{!profiles.length && <option value="technology">Technology reader</option>}</select><ChevronDown size={15} /></div>
-      <button className="button icon-control" aria-label="Reading preferences" title="Reading preferences" onClick={() => setRoute('preferences')}><SlidersHorizontal size={17} /></button>
+    <div className="reader-actions"><button className="button icon-control" aria-label="Reading preferences" title="Reading preferences" onClick={() => setRoute('preferences')}><SlidersHorizontal size={17} /></button>
       <button className="button secondary studio-link" onClick={openStudio}><FlaskConical size={16} /><span>Model Studio</span><ExternalLink size={14} /></button>
     </div>
   </div></header>
@@ -342,28 +339,10 @@ function StoryRow({ story, saved, onOpen, onSave }: { story: Story; saved: boole
   return <article className="story-row"><button className="row-open" onClick={onOpen} aria-label={`Read preview: ${story.title}`}><StoryImage story={story} className="row-image" /><span className="row-copy"><span className="story-meta"><strong>{story.category}</strong><span>·</span><span>{story.source_name || story.subcategory || 'Sample story'}</span><span>·</span><time title={story.provider_name === 'GDELT' ? 'First seen by GDELT; shown in your local time' : 'Publisher-reported time; shown in your local time'} dateTime={story.published_at || undefined}>{formatPublishedAt(story.published_at, story.provider_name)}</time></span><strong className="row-title">{story.title}</strong>{story.summary && <span className="row-summary">{story.summary}</span>}{isPersonalizedReason(story.reason) && <span className="row-reason"><Sparkles size={13} />{story.reason}</span>}</span></button><button className="button icon-control row-save" aria-label={saved ? 'Remove saved story' : 'Save story'} aria-pressed={saved} onClick={onSave}><Bookmark size={17} fill={saved ? 'currentColor' : 'none'} /></button></article>
 }
 
-function ReaderRail({ profile, profileId, historyCount, savedCount, feed, setPreferences, openStudio }: {
-  profile?: Profile; profileId: string; historyCount: number; savedCount: number; feed: Feed | null
-  setPreferences: () => void; openStudio: () => void
-}) {
-  return <aside className="reader-rail" aria-label="Reader information">
-    <section className="rail-card profile-card"><div className="reader-profile"><span className="avatar">{profileId === 'sports' ? 'S' : profileId === 'new' ? 'N' : 'T'}</span><div><strong>{profile?.name || 'Technology reader'}</strong><span>Local demo profile</span></div></div>
-      <div className="profile-numbers"><div><strong>{historyCount}</strong><span>History entries</span></div><div><strong>{savedCount}</strong><span>Saved stories</span></div></div>
-      <p>Your feed uses local profile history. It is not a deployed learned ranker.</p><button className="rail-link" onClick={setPreferences}>Manage preferences <ArrowRight size={15} /></button>
-    </section>
-    <section className="rail-card why-card"><h2>Why this feed?<Sparkles size={17} /></h2><RailReason icon={Layers} title="Personalized order" text={feed?.ranking_mode === 'content_heuristic' || feed?.ranking_mode === 'lightgbm_demo' ? 'Local interaction history influences this response’s ordering.' : feed?.ranking_mode === 'sample_popularity' ? 'Original demo stories use the sample catalog order.' : 'This response preserves the news provider’s ordering.'} /><RailReason icon={ShieldCheck} title="You stay in control" text="Switch profiles, hide a story or reset this profile’s local history." /><RailReason icon={Info} title="Understand the source" text="Publisher headlines link to their source. NewsRank does not independently fact-check them." /></section>
-    <button className="rail-card studio-promo" onClick={openStudio}><span>INSIDE NEWSRANK</span><strong>The intelligence behind the feed.</strong><small>Explore ranking, offline evaluation and serving evidence.</small><span className="rail-link">Open Model Studio <ArrowRight size={15} /></span></button>
-  </aside>
-}
-
-function RailReason({ icon: Icon, title, text }: { icon: typeof Layers; title: string; text: string }) { return <div className="rail-reason"><Icon size={17} /><div><strong>{title}</strong><span>{text}</span></div></div> }
-
-function LibraryPage({ headingRef, libraryTab, setLibraryTab, saved, history, historyStatus, profile, profileId, historyCount, savedCount, feed, onOpen, onSave, setPreferences, openStudio, setRoute }: {
+function LibraryPage({ headingRef, libraryTab, setLibraryTab, saved, history, historyStatus, historyCount, onOpen, onSave, setRoute }: {
   headingRef: RefObject<HTMLHeadingElement>; libraryTab: 'saved' | 'history'; setLibraryTab: (tab: 'saved' | 'history') => void
-  saved: Story[]; history: HistoryEntry[]; historyStatus: LoadStatus; profile?: Profile; historyCount: number; savedCount: number
-  profileId: string
-  feed: Feed | null; onOpen: (story: Story, impressionId?: string) => void; onSave: (story: Story) => void
-  setPreferences: () => void; openStudio: () => void; setRoute: (page: ReaderPage) => void
+  saved: Story[]; history: HistoryEntry[]; historyStatus: LoadStatus; historyCount: number
+  onOpen: (story: Story, impressionId?: string) => void; onSave: (story: Story) => void; setRoute: (page: ReaderPage) => void
 }) {
   const empty = libraryTab === 'saved' ? saved.length === 0 : historyStatus === 'ready' && history.length === 0
   return <>
@@ -375,7 +354,7 @@ function LibraryPage({ headingRef, libraryTab, setLibraryTab, saved, history, hi
       {!empty && libraryTab === 'saved' && <div className="library-list">{saved.map((story) => <StoryRow key={story.id} story={story} saved onOpen={() => onOpen(story, story.impression_id)} onSave={() => onSave(story)} />)}</div>}
       {!empty && libraryTab === 'history' && historyStatus === 'ready' && <div className="history-list">{history.map((entry, index) => <button className="history-item" key={`${entry.happened_at}-${index}`} onClick={() => onOpen(entry.article, entry.impression_id || undefined)}><span className="history-type"><Clock3 size={14} />{eventLabel(entry.event_type)}</span><strong>{entry.article.title || entry.article.id}</strong><span>{entry.article.category || 'Story'} · {formatDateTime(entry.happened_at)}</span></button>)}</div>}
       <div className="notice-box library-notice"><Info size={16} />Saved stories and hidden states stay in this browser. History is stored in local SQLite; an interaction does not mean an article was read.</div>
-    </main><ReaderRail profile={profile} profileId={profileId} historyCount={historyCount} savedCount={savedCount} feed={feed} setPreferences={setPreferences} openStudio={openStudio} /></div>
+    </main></div>
   </>
 }
 

@@ -66,7 +66,7 @@ Open NewsRank at `http://127.0.0.1:5174`. Its Vite server uses this fixed port a
 
 ## Two-minute demo walkthrough
 
-1. Open **For You** as **Technology reader**, then switch to **Sports reader**. The source category and seeded demo history produce different feeds.
+1. Open **For You**. To change the local demo profile, open **Reading preferences** and switch from **Technology reader** to **Sports reader**; profile selection is kept out of the feed header.
 2. Open a publisher headline. NewsRank records a preview-open event tied to the feed impression. The preview offers a publisher link; following it records a separate publisher-click event. Neither event is treated as proof the article was read.
 3. Switch to **New reader**. With no click history, it shows general headlines from the configured provider.
 4. Choose **Trending** to see the current provider headlines. GNews's ordering comes from Google News rankings; this feed does not measure NewsRank reader-click popularity.
