@@ -19,7 +19,7 @@ flowchart LR
     REPORT --> API
 ```
 
-Choose a category and a local demo profile to see the feed respond to that profile's interaction history. The API records each feed response and the ordered stories it returned; it does not verify that every story was visible in the viewport. Preview openings and publisher-link clicks are separate events, and neither means a story was read. Seed interactions are identified separately. This is a small content based recommender, not a model trained on personal data. The LambdaRank model is for offline MIND evaluation and the original sample catalog only; it is not applied to live headlines. The native LightGBM model loads only when its local manifest, feature contract, and checksum validate. Live headlines use provider order or the deterministic content heuristic. **Headlines** follows provider ordering; it is not a NewsRank popularity measure. GNews headlines retain Google News ordering within that provider's results.
+Choose a category and a local demo profile to see the feed respond to that profile's interaction history. The API records each feed response and its ordered stories. The browser separately records a viewport exposure when at least half of a story card stays visible for one second; this still does not mean a story was read. Preview openings and publisher-link clicks are distinct actions. Seed interactions are identified separately. This is a small content-based recommender, not a model trained on personal data. The LambdaRank model is for offline MIND evaluation and the original sample catalog only; it is not applied to live headlines. The native LightGBM model loads only when its local manifest, feature contract, and checksum validate. Live headlines use provider order or the deterministic content heuristic. **Headlines** follows provider ordering; it is not a NewsRank popularity measure. GNews headlines retain Google News ordering within that provider's results.
 
 ## Run the demo
 
@@ -162,20 +162,27 @@ Observed local run: **200 requests**, concurrency **10**, client-side p50 **15.8
 - `GET /api/profiles`
 - `GET /api/feed?profile_id=technology&tab=for-you&limit=10`
 - `GET /api/feed?profile_id=new&tab=for-you&limit=10`
-- Add `&refresh=true` to bypass the current provider cache and fetch the selected category again.
+- Optional feed query parameters `preferred_topics=technology,sports` and `hidden_ids=id1,id2`; add `&refresh=true` to bypass the current provider cache.
 - `POST /api/events` with `event_id`, `impression_id` from the feed response, `profile_id`, `article_id`, and `event_type` (`preview_open` or `publisher_click`). Event IDs are idempotent and an event must match an item served to that profile.
-- `GET /api/history?profile_id=technology` returns that local profile’s sanitized interaction history. `DELETE /api/history?profile_id=technology` clears its local history; cleared demo seeds are not regenerated on restart.
+- `POST /api/exposures` with `event_id`, `impression_id`, `profile_id`, and `article_id`; records a card exposure after the browser’s visibility threshold.
+- `GET /api/history?profile_id=technology` returns that local profile’s sanitized interaction history. `DELETE /api/history?profile_id=technology` clears its local actions and viewport exposure records; cleared demo seeds are not regenerated on restart.
 - `POST /api/articles/{article_id}/click` with `{"profile_id":"technology"}` remains as a legacy preview-history route; new clients should use typed events.
 - `GET /api/results`
 - `GET /api/metrics`
+- `GET /api/source-health`, `/api/engagement`, and `/api/load-test`
 
-Saved stories, hidden stories and preference choices are stored in browser local storage for this demo; they are not authenticated or synced between devices. Topic-interest chips are profile notes only and do not affect ranking; category buttons filter the current feed.
+Saved stories, hidden stories and preference choices are stored in browser local storage for this demo; they are not authenticated or synced between devices. Hidden story IDs are sent with feed requests and omitted before a new impression is logged. In **For You**, selected topic chips add a small `0.3` heuristic score boost to matching categories; this explicit preference is not part of the trained feature contract or MIND evaluation. The Headlines tab keeps provider ordering. Exposure records do not affect ranking.
+
+The API exposes `POST /api/exposures` for one idempotent viewport exposure per story and impression, `GET /api/engagement` for the served → exposed → previewed → publisher-clicked counts and position breakdown, and `GET /api/source-health` for key-free provider outcomes. Provider checks are process-local and clear when the API restarts; errors store only their type. `GET /api/load-test` reads the ignored local `data/results/load_test.json` report and returns “not run” when it is absent.
 
 ## Verify changes
 
 ```powershell
 python -m pytest
-cd frontend; npm run build
+Push-Location frontend
+npm run build
+npm run test:e2e
+Pop-Location
 ```
 
-The tests cover feature behavior and ranking metric edge cases. A MIND score or load result should be reported only after the corresponding pipeline or load command has actually run.
+The browser test uses stubbed API responses and Playwright Chromium. Install its browser once with `cd frontend; npx playwright install chromium`. The tests cover API event validation, source failure metadata, feed preference behavior, feature calculations and Reader/Studio navigation plus viewport exposure. A MIND score or load result should be reported only after the corresponding pipeline or load command has actually run. These UI and tracking changes do not require model training.

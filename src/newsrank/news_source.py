@@ -9,9 +9,11 @@ import os
 import re
 import time
 import xml.etree.ElementTree as ET
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+from statistics import median
 from threading import Lock
 from urllib.error import URLError
 from urllib.parse import parse_qsl, urlencode, urlsplit
@@ -27,6 +29,8 @@ _cache: dict[str, tuple[float, list[dict]]] = {}
 _retry_after: dict[str, float] = {}
 _cache_lock = Lock()
 _free_request_lock = Lock()
+_status_lock = Lock()
+_provider_history: deque[dict] = deque(maxlen=500)
 _free_last_request = 0.0
 FREENEWS_DETAIL_LIMIT = 3
 RSS_FEEDS = {
@@ -79,21 +83,81 @@ def _request_sources(category: str) -> list[dict]:
     """Fetch configured sources concurrently, preferring FreeNewsApi when keyed."""
     tasks = []
     if FREENEWSAPI_KEY:
-        tasks.append(lambda: _request_freenews(category))
+        tasks.append(("FreeNewsApi.io", lambda: _request_freenews(category)))
     if API_KEY:
-        tasks.append(lambda: _request_headlines(category))
-    tasks.append(lambda: _request_gdelt(category))
-    tasks.extend(lambda feed_url=feed_url: _request_rss(feed_url, category) for feed_url in RSS_FEEDS[category])
+        tasks.append(("GNews", lambda: _request_headlines(category)))
+    tasks.append(("GDELT", lambda: _request_gdelt(category)))
+    tasks.extend(("RSS", lambda feed_url=feed_url: _request_rss(feed_url, category))
+                 for feed_url in RSS_FEEDS[category])
+
+    def fetch(provider: str, request) -> list[dict]:
+        started = time.perf_counter()
+        try:
+            articles = request()
+            status = "ok" if articles else "empty"
+            error_type = None
+        except Exception as error:
+            articles = []
+            status = "error"
+            error_type = type(error).__name__
+        dates = []
+        for item in articles:
+            value = str(item.get("published_at") or "")
+            if not value:
+                continue
+            try:
+                parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+                parsed = parsed.replace(tzinfo=parsed.tzinfo or timezone.utc)
+                dates.append((parsed, value))
+            except ValueError:
+                continue
+        record = {
+            "provider": provider,
+            "category": category,
+            "checked_at": datetime.now(timezone.utc).isoformat(),
+            "latency_ms": round((time.perf_counter() - started) * 1000, 2),
+            "status": status,
+            "error_type": error_type,
+            "article_count": len(articles),
+            "newest_story_at": max(dates, key=lambda pair: pair[0])[1] if dates else None,
+        }
+        with _status_lock:
+            _provider_history.appendleft(record)
+        return articles
 
     results = []
     with ThreadPoolExecutor(max_workers=min(5, len(tasks))) as pool:
-        futures = [pool.submit(fetch) for fetch in tasks]
+        futures = [pool.submit(fetch, provider, request) for provider, request in tasks]
         for future in futures:
-            try:
-                results.extend(future.result())
-            except Exception:
-                continue
+            results.extend(future.result())
     return _merge_articles(results)
+
+
+def get_source_status() -> dict:
+    """Return key-free provider health summaries and recent process-local checks."""
+    configured = {
+        "FreeNewsApi.io": bool(FREENEWSAPI_KEY),
+        "GNews": bool(API_KEY),
+        "GDELT": True,
+        "RSS": any(RSS_FEEDS.values()),
+    }
+    with _status_lock:
+        history = list(_provider_history)
+    providers = []
+    for name, is_configured in configured.items():
+        checks = [item for item in history if item["provider"] == name][:20]
+        latest = checks[0] if checks else None
+        completed = [item for item in checks if item["status"] in {"ok", "empty"}]
+        providers.append({
+            "provider": name,
+            "configured": is_configured,
+            "feed_count": sum(len(feeds) for feeds in RSS_FEEDS.values()) if name == "RSS" else None,
+            "checks": len(checks),
+            "success_rate": len(completed) / len(checks) if checks else None,
+            "p50_latency_ms": round(median(item["latency_ms"] for item in checks), 2) if checks else None,
+            **(latest or {}),
+        })
+    return {"providers": providers, "recent_checks": history[:50], "history_scope": "Recent checks held in this API process; reset on restart."}
 
 
 def _request_gdelt(category: str) -> list[dict]:

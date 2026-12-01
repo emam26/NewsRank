@@ -55,3 +55,21 @@ def test_news_source_without_key_and_live_headlines_reports_unavailable(monkeypa
 def test_general_headline_categories_use_whole_words():
     assert news_source._article_category("general", "AI researchers announce a chip design", "") == "Technology"
     assert news_source._article_category("general", "Chairman discusses next year's plans", "") == "World"
+
+
+def test_provider_status_keeps_error_type_without_request_secrets(monkeypatch):
+    monkeypatch.setattr(news_source, "API_KEY", "")
+    monkeypatch.setattr(news_source, "FREENEWSAPI_KEY", "sensitive-test-key")
+    monkeypatch.setattr(news_source, "RSS_FEEDS", {category: () for category in news_source._CATEGORIES})
+    monkeypatch.setattr(news_source, "_request_freenews", lambda _category: (_ for _ in ()).throw(RuntimeError("https://api.example/?key=sensitive-test-key")))
+    with news_source._status_lock:
+        news_source._provider_history.clear()
+
+    news_source._request_sources("technology")
+    status = news_source.get_source_status()
+    latest = next(item for item in status["providers"] if item["provider"] == "FreeNewsApi.io")
+
+    assert latest["configured"] is True
+    assert latest["status"] == "error"
+    assert latest["error_type"] == "RuntimeError"
+    assert "sensitive-test-key" not in str(status)

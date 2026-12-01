@@ -10,7 +10,7 @@ def test_demo_profiles_have_distinct_feeds_and_new_reader_falls_back(tmp_path, m
     monkeypatch.setattr(recommender, "MODEL_PATH", tmp_path / "missing-ranker.txt")
     monkeypatch.setattr(recommender, "MODEL_MANIFEST_PATH", tmp_path / "missing-manifest.json")
     recommender._load_ranker.cache_clear()
-    monkeypatch.setattr(api, "fetch_headlines", lambda _category: ([], "demo"))
+    monkeypatch.setattr(api, "fetch_headlines", lambda _category, force_refresh=False: ([], "demo"))
     api.initialize_db()
     technology = api.feed(profile_id="technology", tab="for-you", limit=10)
     sports = api.feed(profile_id="sports", tab="for-you", limit=10)
@@ -33,7 +33,7 @@ def test_live_headlines_keep_attribution_and_persist_click_interest(tmp_path, mo
         "byline": "Example News", "minutes": 0, "tone": "violet", "source_name": "Example News",
         "url": "https://example.org/article", "published_at": "2026-11-28T10:00:00Z", "provider_rank": 0,
     }
-    monkeypatch.setattr(api, "fetch_headlines", lambda _category: ([story], "live"))
+    monkeypatch.setattr(api, "fetch_headlines", lambda _category, force_refresh=False: ([story], "live"))
     api.initialize_db()
 
     first = api.feed(profile_id="new", tab="for-you", limit=10)
@@ -55,7 +55,7 @@ def test_results_endpoint_distinguishes_missing_output_from_error(tmp_path, monk
 
 def test_provider_failure_is_reported_with_sample_fallback(tmp_path, monkeypatch):
     monkeypatch.setattr(api, "DB_PATH", tmp_path / "unavailable.sqlite")
-    monkeypatch.setattr(api, "fetch_headlines", lambda _category: ([], "unavailable"))
+    monkeypatch.setattr(api, "fetch_headlines", lambda _category, force_refresh=False: ([], "unavailable"))
     api.initialize_db()
 
     feed = api.feed(profile_id="new", tab="for-you", limit=10)
@@ -65,11 +65,27 @@ def test_provider_failure_is_reported_with_sample_fallback(tmp_path, monkeypatch
     assert feed["articles"][0]["id"] in {article["id"] for article in api.ARTICLES}
 
 
+def test_feed_refresh_is_forwarded_to_provider_cache_bypass(tmp_path, monkeypatch):
+    monkeypatch.setattr(api, "DB_PATH", tmp_path / "refresh.sqlite")
+    calls = []
+
+    def fetch_headlines(category, *, force_refresh=False):
+        calls.append((category, force_refresh))
+        return [], "demo"
+
+    monkeypatch.setattr(api, "fetch_headlines", fetch_headlines)
+    api.initialize_db()
+
+    api.feed(profile_id="new", category="sports", refresh=True)
+
+    assert calls == [("sports", True)]
+
+
 def test_impression_events_are_idempotent_and_distinguish_preview_from_publisher_click(tmp_path, monkeypatch):
     monkeypatch.setattr(api, "DB_PATH", tmp_path / "events.sqlite")
     story = {"id": "live-event-story", "title": "A permitted publisher headline", "category": "Technology",
              "url": "https://example.org/story", "source_name": "Example News", "provider_rank": 0}
-    monkeypatch.setattr(api, "fetch_headlines", lambda _category: ([story], "live"))
+    monkeypatch.setattr(api, "fetch_headlines", lambda _category, force_refresh=False: ([story], "live"))
     api.initialize_db()
 
     feed = api.feed(profile_id="new", tab="for-you", limit=10)
@@ -117,7 +133,7 @@ def test_health_checks_the_artifact_loader_instead_of_file_presence(tmp_path, mo
 
 def test_sample_story_cannot_record_a_publisher_click(tmp_path, monkeypatch):
     monkeypatch.setattr(api, "DB_PATH", tmp_path / "demo-event.sqlite")
-    monkeypatch.setattr(api, "fetch_headlines", lambda _category: ([], "demo"))
+    monkeypatch.setattr(api, "fetch_headlines", lambda _category, force_refresh=False: ([], "demo"))
     api.initialize_db()
     feed = api.feed(profile_id="new", category="all", limit=10)
     event = api.EventRequest(event_id=uuid4(), impression_id=feed["impression_id"], profile_id="new",
@@ -129,3 +145,111 @@ def test_sample_story_cannot_record_a_publisher_click(tmp_path, monkeypatch):
         assert exc.status_code == 409
     else:
         raise AssertionError("sample stories have no publisher destination")
+
+
+def test_history_endpoint_clears_preview_and_legacy_events_without_reseeding(tmp_path, monkeypatch):
+    monkeypatch.setattr(api, "DB_PATH", tmp_path / "history.sqlite")
+    monkeypatch.setattr(api, "fetch_headlines", lambda _category, force_refresh=False: ([], "demo"))
+    api.initialize_db()
+
+    feed = api.feed(profile_id="new", category="all", limit=10)
+    event = api.EventRequest(event_id=uuid4(), impression_id=feed["impression_id"], profile_id="new",
+                             article_id=feed["articles"][0]["id"], event_type="preview_open")
+    api.record_event(event)
+    api.record_exposure(api.ExposureRequest(event_id=uuid4(), impression_id=feed["impression_id"], profile_id="new",
+                                             article_id=feed["articles"][0]["id"]))
+    api.click("world-01", api.ClickRequest(profile_id="new"))
+
+    history = api.interaction_history(profile_id="new")
+    assert {entry["event_type"] for entry in history["entries"]} == {"preview_open", "legacy_preview"}
+    assert all("impression_id" in entry for entry in history["entries"])
+    assert next(entry for entry in history["entries"] if entry["event_type"] == "legacy_preview")["impression_id"] is None
+
+    assert api.engagement_metrics()["viewport_exposures"] == 1
+    assert api.clear_interaction_history(profile_id="new") == {"ok": True, "deleted": 3}
+    assert api.interaction_history(profile_id="new")["entries"] == []
+    assert api.engagement_metrics()["viewport_exposures"] == 0
+    assert api.profiles()[-1]["history_count"] == 0
+
+
+def test_viewport_exposure_is_deduplicated_and_separate_from_reading_history(tmp_path, monkeypatch):
+    monkeypatch.setattr(api, "DB_PATH", tmp_path / "exposures.sqlite")
+    monkeypatch.setattr(api, "fetch_headlines", lambda _category, force_refresh=False: ([], "demo"))
+    api.initialize_db()
+    feed = api.feed(profile_id="new", category="all", limit=10)
+    fields = {"impression_id": feed["impression_id"], "profile_id": "new", "article_id": feed["articles"][0]["id"]}
+
+    first_event_id = uuid4()
+    first = api.record_exposure(api.ExposureRequest(event_id=first_event_id, **fields))
+    second = api.record_exposure(api.ExposureRequest(event_id=uuid4(), **fields))
+
+    assert first["duplicate"] is False
+    assert second["duplicate"] is True
+    try:
+        api.record_exposure(api.ExposureRequest(event_id=first_event_id, impression_id=feed["impression_id"], profile_id="new", article_id=feed["articles"][1]["id"]))
+    except HTTPException as exc:
+        assert exc.status_code == 409
+    else:
+        raise AssertionError("an exposure ID cannot be reused for a different story")
+    assert next(item for item in api.profiles() if item["id"] == "new")["history_count"] == 0
+    metrics = api.engagement_metrics()
+    assert metrics["served_items"] == 10
+    assert metrics["viewport_exposures"] == 1
+    assert metrics["previewed_items"] == 0
+    assert metrics["publisher_clicked_items"] == 0
+    assert metrics["position_funnel"][0]["exposed"] == 1
+
+
+def test_live_feed_applies_topic_preferences_and_hidden_ids(tmp_path, monkeypatch):
+    monkeypatch.setattr(api, "DB_PATH", tmp_path / "preferences.sqlite")
+    api.live_article_by_id.clear()
+    candidates = [
+        {"id": "zz-technology", "title": "Technology story", "category": "Technology", "provider_rank": 0, "url": "https://example.org/tech"},
+        {"id": "aa-sports", "title": "Sports story", "category": "Sports", "provider_rank": 1, "url": "https://example.org/sports"},
+        {"id": "hidden-sports", "title": "Hidden sports story", "category": "Sports", "provider_rank": 2, "url": "https://example.org/hidden"},
+        {"id": "world-story", "title": "World story", "category": "World", "provider_rank": 3, "url": "https://example.org/world"},
+        {"id": "business-story", "title": "Business story", "category": "Business", "provider_rank": 4, "url": "https://example.org/business"},
+    ]
+    monkeypatch.setattr(api, "fetch_headlines", lambda _category, force_refresh=False: (candidates, "live"))
+    api.initialize_db()
+
+    feed = api.feed(profile_id="new", category="all", limit=10, preferred_topics="sports,not-a-category", hidden_ids="hidden-sports,nonexistent-id")
+
+    assert feed["preferred_topics"] == ["sports"]
+    assert feed["ranking_mode"] == "topic_preference"
+    assert feed["topic_preference_boost"] == 0.3
+    assert [item["id"] for item in feed["articles"]][:2] == ["aa-sports", "zz-technology"]
+    assert feed["articles"][0]["ranking_score"] > feed["articles"][1]["ranking_score"]
+    assert feed["articles"][0]["ranking_preference_boost"] == 0.3
+    assert feed["articles"][1]["ranking_preference_boost"] == 0.0
+    assert all(item["ranking_features"] is None for item in feed["articles"])
+    assert feed["excluded_story_count"] == 1
+
+
+def test_live_heuristic_returns_feature_diagnostics_for_ranking_inspector(tmp_path, monkeypatch):
+    monkeypatch.setattr(api, "DB_PATH", tmp_path / "diagnostics.sqlite")
+    api.live_article_by_id.clear()
+    candidates = [
+        {"id": "live-tech", "title": "Technology research advances chips", "category": "Technology", "provider_rank": 0, "url": "https://example.org/tech"},
+        {"id": "live-sports", "title": "Sports team wins championship", "category": "Sports", "provider_rank": 1, "url": "https://example.org/sports"},
+    ]
+    monkeypatch.setattr(api, "fetch_headlines", lambda _category, force_refresh=False: (candidates, "live"))
+    api.initialize_db()
+
+    feed = api.feed(profile_id="technology", category="technology", limit=10)
+
+    assert feed["ranking_mode"] == "content_heuristic"
+    assert all(isinstance(item["ranking_score"], float) for item in feed["articles"])
+    assert all(set(item["ranking_features"]) == {"recent_popularity", "content_similarity", "category_interest"} for item in feed["articles"])
+
+
+def test_load_test_endpoint_reports_missing_or_filtered_local_artifact(tmp_path, monkeypatch):
+    monkeypatch.setattr(api, "LOAD_TEST_PATH", tmp_path / "load_test.json")
+    assert api.load_test_results()["status"] == "not_run"
+    api.LOAD_TEST_PATH.write_text('{"requests": 20, "p95_latency_ms": 42.5, "error_rate": 0.05, "endpoint": "private"}', encoding="utf-8")
+
+    report = api.load_test_results()
+
+    assert report["available"] is True
+    assert report["p95_latency_ms"] == 42.5
+    assert "endpoint" not in report

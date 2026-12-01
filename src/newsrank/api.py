@@ -17,12 +17,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
 from .features import FEATURE_CONTRACT_VERSION
-from .recommender import get_ranker_status, load_catalog, rank_articles
-from .news_source import fetch_headlines
+from .recommender import TOPIC_PREFERENCE_BOOST, get_ranker_status, load_catalog, rank_articles
+from .news_source import fetch_headlines, get_source_status
 
 ROOT = Path(__file__).resolve().parents[2]
 DB_PATH = Path(os.getenv("NEWSRANK_DB_PATH", ROOT / "data" / "newsrank.db"))
 RESULTS_PATH = Path(os.getenv("NEWSRANK_RESULTS_PATH", ROOT / "data" / "results" / "evaluation.json"))
+LOAD_TEST_PATH = ROOT / "data" / "results" / "load_test.json"
 METRICS_PATH = ROOT / "data" / "results" / "requests.jsonl"
 ARTICLES = load_catalog()
 article_by_id = {article["id"]: article for article in ARTICLES}
@@ -89,6 +90,7 @@ def initialize_db() -> None:
         db.execute("CREATE TABLE IF NOT EXISTS impressions (id TEXT PRIMARY KEY, profile_id TEXT NOT NULL, created_at TEXT NOT NULL, source_mode TEXT NOT NULL, ranking_mode TEXT NOT NULL)")
         db.execute("CREATE TABLE IF NOT EXISTS impression_items (impression_id TEXT NOT NULL, article_id TEXT NOT NULL, position INTEGER NOT NULL, article_data TEXT NOT NULL, publisher_link_available INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (impression_id, article_id), FOREIGN KEY (impression_id) REFERENCES impressions(id) ON DELETE CASCADE)")
         db.execute("CREATE TABLE IF NOT EXISTS events (event_id TEXT PRIMARY KEY, impression_id TEXT NOT NULL, profile_id TEXT NOT NULL, article_id TEXT NOT NULL, event_type TEXT NOT NULL CHECK (event_type IN ('preview_open', 'publisher_click')), created_at TEXT NOT NULL, article_data TEXT NOT NULL, FOREIGN KEY (impression_id, article_id) REFERENCES impression_items(impression_id, article_id) ON DELETE CASCADE)")
+        db.execute("CREATE TABLE IF NOT EXISTS exposures (impression_id TEXT NOT NULL, article_id TEXT NOT NULL, event_id TEXT NOT NULL UNIQUE, profile_id TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY (impression_id, article_id), FOREIGN KEY (impression_id, article_id) REFERENCES impression_items(impression_id, article_id) ON DELETE CASCADE)")
         db.execute("CREATE INDEX IF NOT EXISTS events_profile_time ON events(profile_id, created_at)")
         db.execute("CREATE TABLE IF NOT EXISTS app_state (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
         click_columns = {row[1] for row in db.execute("PRAGMA table_info(clicks)")}
@@ -152,6 +154,13 @@ class EventRequest(BaseModel):
     event_type: Literal["preview_open", "publisher_click"]
 
 
+class ExposureRequest(BaseModel):
+    event_id: UUID
+    impression_id: UUID
+    profile_id: str
+    article_id: str
+
+
 @app.get("/api/health")
 def health():
     model = get_ranker_status()
@@ -179,6 +188,8 @@ def feed(
     limit: Annotated[int, Query(ge=1, le=20)] = 10,
     category: Annotated[str, Query(pattern="^(personalized|all|world|business|technology|science|health|sports|entertainment)$")] = "personalized",
     refresh: bool = False,
+    preferred_topics: str = "",
+    hidden_ids: str = "",
 ):
     with connect() as db:
         profile = db.execute("SELECT id FROM profiles WHERE id=?", (profile_id,)).fetchone()
@@ -218,6 +229,13 @@ def feed(
         else:
             source_message = "Showing original sample stories. GDELT is enabled by default; add news provider keys or RSS feed URLs to your local .env for more sources."
 
+    allowed_topics = {"world", "business", "technology", "science", "health", "sports", "entertainment"}
+    selected_topics = {topic.strip().lower() for topic in preferred_topics.split(",") if topic.strip().lower() in allowed_topics}
+    excluded_ids = {article_id.strip() for article_id in hidden_ids.split(",")[:100] if article_id.strip()}
+    candidate_count = len(candidates)
+    candidates = [item for item in candidates if item.get("id") not in excluded_ids]
+    excluded_story_count = candidate_count - len(candidates)
+
     history_articles = []
     for row in rows:
         live_item = _live_article(row["article_id"])
@@ -249,9 +267,12 @@ def feed(
         history_articles=history_articles,
         preserve_source_order=is_live and (tab == "trending" or not history),
         use_ranker=not is_live,
+        preferred_categories=selected_topics,
     )
     model_status = get_ranker_status() if should_use_ranker else None
-    if is_live and (tab == "trending" or not history):
+    if is_live and selected_topics and not history:
+        ranking_mode = "topic_preference"
+    elif is_live and not selected_topics and (tab == "trending" or not history):
         ranking_mode = "provider_order"
     elif is_live:
         ranking_mode = "content_heuristic"
@@ -293,6 +314,9 @@ def feed(
         "ranker_fallback": ranker_fallback,
         "ranking_fallback_reason": fallback_reason,
         "feature_contract_version": FEATURE_CONTRACT_VERSION,
+        "preferred_topics": sorted(selected_topics),
+        "topic_preference_boost": TOPIC_PREFERENCE_BOOST if selected_topics else 0.0,
+        "excluded_story_count": excluded_story_count,
         "articles": stories,
     }
 
@@ -323,6 +347,45 @@ def record_event(payload: EventRequest):
              datetime.now(timezone.utc).isoformat(), item["article_data"]),
         )
     return {"ok": True, "duplicate": False, "event_id": event_id}
+
+
+@app.post("/api/exposures")
+def record_exposure(payload: ExposureRequest):
+    """Record one viewport exposure per article in a feed impression."""
+    impression_id = str(payload.impression_id)
+    with connect() as db:
+        item = db.execute(
+            "SELECT 1 FROM impression_items ii JOIN impressions i ON i.id=ii.impression_id WHERE ii.impression_id=? AND ii.article_id=? AND i.profile_id=?",
+            (impression_id, payload.article_id, payload.profile_id),
+        ).fetchone()
+        if not item:
+            raise HTTPException(status_code=404, detail="Article is not part of this profile's impression")
+        used_event_id = db.execute(
+            "SELECT impression_id, article_id, profile_id FROM exposures WHERE event_id=?",
+            (str(payload.event_id),),
+        ).fetchone()
+        if used_event_id and (used_event_id["impression_id"], used_event_id["article_id"], used_event_id["profile_id"]) != (impression_id, payload.article_id, payload.profile_id):
+            raise HTTPException(status_code=409, detail="Exposure ID was already used for a different story")
+        previous = db.execute(
+            "SELECT event_id FROM exposures WHERE impression_id=? AND article_id=?",
+            (impression_id, payload.article_id),
+        ).fetchone()
+        if previous:
+            return {"ok": True, "duplicate": True, "event_id": previous["event_id"]}
+        inserted = db.execute(
+            "INSERT OR IGNORE INTO exposures(impression_id, article_id, event_id, profile_id, created_at) VALUES (?, ?, ?, ?, ?)",
+            (impression_id, payload.article_id, str(payload.event_id), payload.profile_id,
+             datetime.now(timezone.utc).isoformat()),
+        )
+        if inserted.rowcount == 0:
+            previous = db.execute(
+                "SELECT event_id FROM exposures WHERE impression_id=? AND article_id=?",
+                (impression_id, payload.article_id),
+            ).fetchone()
+            if previous:
+                return {"ok": True, "duplicate": True, "event_id": previous["event_id"]}
+            raise HTTPException(status_code=409, detail="Exposure ID was already used for a different story")
+    return {"ok": True, "duplicate": False, "event_id": str(payload.event_id)}
 
 
 @app.get("/api/history")
@@ -363,7 +426,8 @@ def clear_interaction_history(profile_id: str = Query(...)):
             raise HTTPException(status_code=404, detail="Profile not found")
         deleted_events = db.execute("DELETE FROM events WHERE profile_id=?", (profile_id,)).rowcount
         deleted_legacy = db.execute("DELETE FROM clicks WHERE profile_id=?", (profile_id,)).rowcount
-    return {"ok": True, "deleted": deleted_events + deleted_legacy}
+        deleted_exposures = db.execute("DELETE FROM exposures WHERE profile_id=?", (profile_id,)).rowcount
+    return {"ok": True, "deleted": deleted_events + deleted_legacy + deleted_exposures}
 
 
 @app.post("/api/articles/{article_id}/click")
@@ -388,9 +452,66 @@ def results():
     if not RESULTS_PATH.exists():
         return {"available": False, "status": "not_run", "message": "Run the MIND-small pipeline to populate measured results."}
     try:
-        return {"available": True, "status": "ready", **json.loads(RESULTS_PATH.read_text(encoding="utf-8"))}
-    except (OSError, json.JSONDecodeError):
+        report = json.loads(RESULTS_PATH.read_text(encoding="utf-8"))
+        if not isinstance(report, dict):
+            raise ValueError("The evaluation report must be a JSON object")
+        return {"available": True, "status": "ready", **report}
+    except (OSError, json.JSONDecodeError, ValueError):
         return {"available": False, "status": "error", "message": "The local evaluation file could not be read."}
+
+
+@app.get("/api/source-health")
+def source_health():
+    return get_source_status()
+
+
+@app.get("/api/engagement")
+def engagement_metrics():
+    with connect() as db:
+        served = db.execute("SELECT COUNT(*) FROM impression_items").fetchone()[0]
+        exposures = db.execute("SELECT COUNT(*) FROM exposures").fetchone()[0]
+        previewed = db.execute("SELECT COUNT(*) FROM impression_items ii WHERE EXISTS(SELECT 1 FROM events ev WHERE ev.impression_id=ii.impression_id AND ev.article_id=ii.article_id AND ev.event_type='preview_open')").fetchone()[0]
+        publisher_clicked = db.execute("SELECT COUNT(*) FROM impression_items ii WHERE EXISTS(SELECT 1 FROM events ev WHERE ev.impression_id=ii.impression_id AND ev.article_id=ii.article_id AND ev.event_type='publisher_click')").fetchone()[0]
+        positions = db.execute(
+            """SELECT ii.position, COUNT(*) AS served,
+                SUM(EXISTS(SELECT 1 FROM exposures ex WHERE ex.impression_id=ii.impression_id AND ex.article_id=ii.article_id)) AS exposed,
+                SUM(EXISTS(SELECT 1 FROM events ev WHERE ev.impression_id=ii.impression_id AND ev.article_id=ii.article_id AND ev.event_type='preview_open')) AS previewed,
+                SUM(EXISTS(SELECT 1 FROM events ev WHERE ev.impression_id=ii.impression_id AND ev.article_id=ii.article_id AND ev.event_type='publisher_click')) AS publisher_clicked
+                FROM impression_items ii GROUP BY ii.position ORDER BY ii.position"""
+        ).fetchall()
+    return {
+        "served_items": served,
+        "viewport_exposures": exposures,
+        "previewed_items": previewed,
+        "publisher_clicked_items": publisher_clicked,
+        "exposure_rate": exposures / served if served else None,
+        "position_funnel": [dict(row) for row in positions],
+        "note": "An exposure means at least half of a story card was visible for one second; it does not mean the story was read.",
+    }
+
+
+@app.get("/api/load-test")
+def load_test_results():
+    if not LOAD_TEST_PATH.exists():
+        return {"available": False, "status": "not_run", "message": "No local load-test report is attached."}
+    try:
+        report = json.loads(LOAD_TEST_PATH.read_text(encoding="utf-8"))
+        if not isinstance(report, dict):
+            raise ValueError("The load-test report must be a JSON object")
+    except (OSError, json.JSONDecodeError, ValueError):
+        return {"available": False, "status": "error", "message": "The local load-test report could not be read."}
+    return {
+        "available": True,
+        "status": "ready",
+        "requests": report.get("requests"),
+        "concurrency": report.get("concurrency"),
+        "duration_seconds": report.get("duration_seconds"),
+        "request_rate_per_second": report.get("request_rate_per_second"),
+        "p50_latency_ms": report.get("p50_latency_ms"),
+        "p95_latency_ms": report.get("p95_latency_ms"),
+        "error_rate": report.get("error_rate"),
+        "measurement": report.get("measurement"),
+    }
 
 
 @app.get("/api/metrics")
