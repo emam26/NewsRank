@@ -163,9 +163,12 @@ Observed local run: **200 requests**, concurrency **10**, client-side p50 **15.8
 - `GET /api/feed?profile_id=technology&tab=for-you&limit=10`
 - `GET /api/feed?profile_id=new&tab=for-you&limit=10`
 - `POST /api/events` with `event_id`, `impression_id` from the feed response, `profile_id`, `article_id`, and `event_type` (`preview_open` or `publisher_click`). Event IDs are idempotent and an event must match an item served to that profile.
+- `GET /api/history?profile_id=technology` returns that local profile’s sanitized interaction history. `DELETE /api/history?profile_id=technology` clears its local history; cleared demo seeds are not regenerated on restart.
 - `POST /api/articles/{article_id}/click` with `{"profile_id":"technology"}` remains as a legacy preview-history route; new clients should use typed events.
 - `GET /api/results`
 - `GET /api/metrics`
+
+Saved stories, hidden stories and preference choices are stored in browser local storage for this demo; they are not authenticated or synced between devices. Topic-interest chips are profile notes only and do not affect ranking; category buttons filter the current feed.
 
 ## Verify changes
 

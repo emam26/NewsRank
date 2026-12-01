@@ -8,6 +8,7 @@ Build a small, interview-ready news recommender. The demo feed uses original sam
 
 - Python package: `src/newsrank`; FastAPI serves the demo and reads local SQLite state.
 - Reader impressions and ordered article metadata are stored in SQLite; typed, idempotent `preview_open` and `publisher_click` events must reference the same profile's impression. Seed and legacy preview history remain identified separately. Opening a preview is not evidence that a story was read.
+- `GET /api/history` returns sanitized per-profile interaction history; `DELETE /api/history` clears it without reseeding. Reader saves, hidden stories, and preference choices stay in browser local storage and are local-demo state, not authenticated account data. Topic chips are notes only and do not change ranking; category buttons filter the active feed.
 - LightGBM artifacts use native text serialization plus a manifest; serving verifies the manifest, feature names/version, and SHA-256 before loading. Health reflects actual validation. The learned ranker stays disabled on live publisher headlines; provider order or the deterministic heuristic is used.
 - Offline MIND and demo serving now share title-only text input, but their encoders and IDF scopes differ and feature parity is not qualified. Keep the live learned-ranker gate closed until feature values are validated on the live domain.
 - React + TypeScript client: `frontend/`.
@@ -19,6 +20,7 @@ Build a small, interview-ready news recommender. The demo feed uses original sam
 - Show publisher/source/date and link to the original article. Do not claim provider-sourced stories are independently fact-checked. MIND results are offline ranking evidence, not live-feed validation.
 - Keep `.env.example` files out of Git; the local frontend example is intentionally untracked.
 - Prefer small, direct implementations. Add a dependency or abstraction only when it supports a required capability.
+- Follow the supplied reader and Model Studio mockup structure. Keep live source state, ranking reasons, offline evaluation, and serving evidence tied to API responses; show provider headlines without article snippets.
 
 ## Reuse before reading
 
@@ -28,4 +30,4 @@ For larger independent tasks, use `.agents/skills/orchestrated-engineering/SKILL
 
 ## Validation
 
-The README lists the current setup and verification commands. Latest implementation validation: `python -m pytest -q` (24 passed) and `npm run build` from `frontend/` (success). No MIND data, measured evaluation report, or trained artifact was present in this checkout; the user must accept the research terms and provide the dataset before running the offline pipeline. Record only commands actually run and their observed outcome.
+The README lists the current setup and verification commands. Latest UI pass: `npm run build` succeeded; `python -m py_compile src/newsrank/api.py` succeeded; `/api/history?profile_id=technology` returned HTTP 200; browser review covered Reader, Library, Preferences, and all five Studio pages. No tests were run for this visual update. No MIND data, measured evaluation report, or trained artifact was present in this checkout; the user must accept the research terms and provide the dataset before running the offline pipeline. Record only commands actually run and their observed outcome.

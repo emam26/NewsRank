@@ -76,6 +76,12 @@ def _live_article(article_id: str) -> dict | None:
         return article
 
 
+def _stored_article(article: dict) -> dict:
+    """Keep only headline metadata in local impression history; never store article bodies."""
+    allowed = ("id", "title", "category", "subcategory", "source_name", "provider_name", "url", "image_url", "published_at", "tone", "reason")
+    return {key: article[key] for key in allowed if key in article}
+
+
 def initialize_db() -> None:
     with connect() as db:
         db.execute("CREATE TABLE IF NOT EXISTS profiles (id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL)")
@@ -84,6 +90,7 @@ def initialize_db() -> None:
         db.execute("CREATE TABLE IF NOT EXISTS impression_items (impression_id TEXT NOT NULL, article_id TEXT NOT NULL, position INTEGER NOT NULL, article_data TEXT NOT NULL, publisher_link_available INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (impression_id, article_id), FOREIGN KEY (impression_id) REFERENCES impressions(id) ON DELETE CASCADE)")
         db.execute("CREATE TABLE IF NOT EXISTS events (event_id TEXT PRIMARY KEY, impression_id TEXT NOT NULL, profile_id TEXT NOT NULL, article_id TEXT NOT NULL, event_type TEXT NOT NULL CHECK (event_type IN ('preview_open', 'publisher_click')), created_at TEXT NOT NULL, article_data TEXT NOT NULL, FOREIGN KEY (impression_id, article_id) REFERENCES impression_items(impression_id, article_id) ON DELETE CASCADE)")
         db.execute("CREATE INDEX IF NOT EXISTS events_profile_time ON events(profile_id, created_at)")
+        db.execute("CREATE TABLE IF NOT EXISTS app_state (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
         click_columns = {row[1] for row in db.execute("PRAGMA table_info(clicks)")}
         if "article_data" not in click_columns:
             db.execute("ALTER TABLE clicks ADD COLUMN article_data TEXT")
@@ -99,14 +106,17 @@ def initialize_db() -> None:
         ]
         db.executemany("INSERT OR IGNORE INTO profiles VALUES (?, ?, ?)", profiles)
         db.executemany("UPDATE profiles SET description=? WHERE id=?", [(item[2], item[0]) for item in profiles])
-        seeded = db.execute("SELECT COUNT(*) FROM clicks WHERE profile_id IN ('technology','sports')").fetchone()[0]
-        if not seeded:
-            now = datetime.now(timezone.utc).isoformat()
-            db.executemany("INSERT INTO clicks(profile_id, article_id, clicked_at, event_type) VALUES (?, ?, ?, 'seed')", [
-                ("technology", item, now) for item in ("tech-01", "tech-02", "tech-03")
-            ] + [
-                ("sports", item, now) for item in ("sports-01", "sports-02", "sports-03")
-            ])
+        seed_state = db.execute("SELECT value FROM app_state WHERE key='demo_history_seeded'").fetchone()
+        if seed_state is None:
+            seeded = db.execute("SELECT COUNT(*) FROM clicks WHERE profile_id IN ('technology','sports') AND event_type='seed'").fetchone()[0]
+            if not seeded:
+                now = datetime.now(timezone.utc).isoformat()
+                db.executemany("INSERT INTO clicks(profile_id, article_id, clicked_at, event_type) VALUES (?, ?, ?, 'seed')", [
+                    ("technology", item, now) for item in ("tech-01", "tech-02", "tech-03")
+                ] + [
+                    ("sports", item, now) for item in ("sports-01", "sports-02", "sports-03")
+                ])
+            db.execute("INSERT INTO app_state(key, value) VALUES ('demo_history_seeded', '1')")
 
 
 @app.middleware("http")
@@ -264,7 +274,7 @@ def feed(
         db.executemany(
             "INSERT INTO impression_items(impression_id, article_id, position, article_data, publisher_link_available) VALUES (?, ?, ?, ?, ?)",
             [(impression_id, item["id"], position,
-              json.dumps({key: item[key] for key in ("id", "title", "category") if key in item}),
+              json.dumps(_stored_article(item)),
               int(bool(item.get("url"))))
              for position, item in enumerate(stories, start=1)],
         )
@@ -312,6 +322,47 @@ def record_event(payload: EventRequest):
              datetime.now(timezone.utc).isoformat(), item["article_data"]),
         )
     return {"ok": True, "duplicate": False, "event_id": event_id}
+
+
+@app.get("/api/history")
+def interaction_history(profile_id: str = Query(...)):
+    with connect() as db:
+        if db.execute("SELECT 1 FROM profiles WHERE id=?", (profile_id,)).fetchone() is None:
+            raise HTTPException(status_code=404, detail="Profile not found")
+        legacy_rows = db.execute(
+            "SELECT article_id, article_data, clicked_at AS happened_at, event_type, NULL AS impression_id FROM clicks WHERE profile_id=?",
+            (profile_id,),
+        ).fetchall()
+        event_rows = db.execute(
+            "SELECT article_id, article_data, created_at AS happened_at, event_type, impression_id FROM events WHERE profile_id=?",
+            (profile_id,),
+        ).fetchall()
+    rows = sorted([*legacy_rows, *event_rows], key=lambda row: row["happened_at"], reverse=True)[:100]
+    entries = []
+    for row in rows:
+        try:
+            article = json.loads(row["article_data"] or "{}")
+        except json.JSONDecodeError:
+            article = {}
+        if not isinstance(article, dict) or not article.get("id"):
+            article = _live_article(row["article_id"]) or article_by_id.get(row["article_id"]) or {}
+        entries.append({
+            "article": _stored_article(article),
+            "event_type": row["event_type"],
+            "happened_at": row["happened_at"],
+            "impression_id": row["impression_id"],
+        })
+    return {"profile_id": profile_id, "entries": entries}
+
+
+@app.delete("/api/history")
+def clear_interaction_history(profile_id: str = Query(...)):
+    with connect() as db:
+        if db.execute("SELECT 1 FROM profiles WHERE id=?", (profile_id,)).fetchone() is None:
+            raise HTTPException(status_code=404, detail="Profile not found")
+        deleted_events = db.execute("DELETE FROM events WHERE profile_id=?", (profile_id,)).rowcount
+        deleted_legacy = db.execute("DELETE FROM clicks WHERE profile_id=?", (profile_id,)).rowcount
+    return {"ok": True, "deleted": deleted_events + deleted_legacy}
 
 
 @app.post("/api/articles/{article_id}/click")
