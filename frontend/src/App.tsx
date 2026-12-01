@@ -204,7 +204,7 @@ export default function App() {
 
   const pageTitle = readerPage === 'preferences' ? 'Reading preferences' : readerPage === 'library' ? 'My library' : tab === 'headlines' ? 'Explore the headlines.' : 'Good reading starts here.'
   return <div className="reader-app">
-    <PrototypeNote>LOCAL NEWS DEMO · Live publisher headlines · No deployed learned ranking model</PrototypeNote>
+    <PrototypeNote>LOCAL DEMO · Live headlines · Learned ranker not deployed</PrototypeNote>
     <ReaderHeader tab={tab} setTab={(next) => { setTab(next); setRoute('feed') }} page={readerPage} setRoute={setRoute}
       profileId={profileId} profiles={profiles} setProfileId={setProfileId} openStudio={() => setWorkspace('studio')} />
 
@@ -438,7 +438,7 @@ function OverviewScreen({ feed, source, modelState, reportState, apiState, metri
     <EvidenceBanner><strong>Evidence boundary.</strong> No local evaluation artifact is attached unless the API reports measured results. Live headlines use provider order or a qualified content heuristic; the learned ranker is not enabled for them.</EvidenceBanner>
     <section className="studio-stat-grid">
       <StatCard label="Reader serving" value={feed?.ranking_mode === 'provider_order' ? 'Provider order' : 'Heuristic'} detail={feed ? `Current response · ${source}` : 'Current feed not loaded'} icon={Layers} />
-      <StatCard label="Learned live ranker" value="Not enabled" detail={feed?.ranking_fallback_reason || 'Live-domain qualification is required'} icon={Cpu} />
+      <StatCard label="Learned live ranker" value="Not enabled" detail={feed?.ranking_fallback_reason === 'live_domain_qualification_required' ? 'Domain qualification required' : feed?.ranking_fallback_reason?.replace(/_/g, ' ') || 'Live-domain qualification is required'} icon={Cpu} />
       <StatCard label="Offline evaluation" value={results?.available ? 'Results attached' : reportState} detail={results?.dataset || results?.message || 'Local MIND output not attached'} icon={BarChart3} />
       <StatCard label="Deployment" value="Local demo" detail="The app runs on this development machine" icon={ShieldCheck} />
     </section>
@@ -520,7 +520,7 @@ function ComparisonRow({ label, detail, role, ndcg, mrr }: { label: string; deta
 function studioEyebrow(page: StudioPage) { return ({ overview: 'RECOMMENDATION WORKSPACE', ranking: 'RECOMMENDATION INTELLIGENCE', evaluations: 'MODEL QUALITY', sources: 'DATA ENGINEERING', serving: 'SYSTEM RELIABILITY' })[page] }
 function studioTitle(page: StudioPage) { return ({ overview: 'Model overview', ranking: 'Ranking inspector', evaluations: 'Offline evaluations', sources: 'Data & sources', serving: 'Serving health' })[page] }
 function studioDescription(page: StudioPage) { return ({ overview: 'Understand the recommendation stack, evidence and next release gates.', ranking: 'Inspect the stages and context behind a feed decision.', evaluations: 'Compare ranking methods on a chronological held-out replay.', sources: 'Keep provider freshness, rights and data versions visible.', serving: 'Track actual readiness, fallback behavior and latency evidence.' })[page] }
-function sourceName(mode?: Feed['source_mode']) { return ({ live: 'Live publisher headlines', live_cached: 'Cached publisher headlines', demo: 'Original sample catalog', unavailable: 'Sample stories · publisher source unavailable' } as Record<string, string>)[mode || 'unavailable'] }
+function sourceName(mode?: Feed['source_mode']) { return ({ live: 'Live headlines', live_cached: 'Cached headlines', demo: 'Sample catalog', unavailable: 'Sources unavailable' } as Record<string, string>)[mode || 'unavailable'] }
 function capitalize(value: string) { return value ? value[0].toUpperCase() + value.slice(1) : value }
 function formatDate(value?: string) { if (!value) return 'Recent'; const date = new Date(value); return Number.isNaN(date.getTime()) ? 'Recent' : date.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) }
 function formatDateTime(value?: string) { if (!value) return 'Date not available'; const date = new Date(value); return Number.isNaN(date.getTime()) ? 'Date not available' : date.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) }

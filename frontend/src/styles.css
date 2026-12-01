@@ -1,5 +1,5 @@
 :root {
-  font-family: Arial, Helvetica, sans-serif;
+  font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   color: #242823;
   background: #f7f5ef;
   font-synthesis: none;
@@ -49,7 +49,7 @@ button:disabled { cursor: not-allowed; opacity: .55; }
 .reader-main { width: min(100%, 1360px); margin: 0 auto; padding: 32px 32px 28px; }
 .reader-intro { display: flex; align-items: end; justify-content: space-between; gap: 20px; margin: 0 0 18px; }
 .eyebrow { color: var(--rust); font-size: 10px; font-weight: 750; letter-spacing: .15em; }
-.reader-intro h1, .page-heading h1 { margin: 14px 0 10px; font: 500 44px/1.08 Georgia, "Times New Roman", serif; letter-spacing: -.045em; }
+.reader-intro h1, .page-heading h1 { margin: 14px 0 10px; font: 500 48px/1.08 Georgia, "Times New Roman", serif; letter-spacing: -.045em; }
 .reader-intro p, .page-heading p { margin: 0; color: var(--muted); font-size: 14px; line-height: 1.55; }
 .refresh-button { min-height: 42px; margin: 0 0 5px; }
 .category-nav { min-height: 53px; display: flex; align-items: center; gap: 8px; overflow-x: auto; border-bottom: 1px solid var(--line); scrollbar-width: none; }
@@ -294,12 +294,12 @@ button:disabled { cursor: not-allowed; opacity: .55; }
 }
 @media (max-width: 640px) {
   .prototype-note { padding: 6px 12px; font-size: 9px; }
-  .reader-header-inner { height: auto; min-height: 70px; display: flex; flex-wrap: wrap; gap: 5px 9px; padding: 11px 16px 0; }
+  .reader-header-inner { height: auto; min-height: 70px; display: flex; flex-wrap: wrap; gap: 9px 9px; padding: 11px 16px 8px; }
   .brand { font-size: 21px; gap: 7px; }.brand-mark { width: 29px; height: 29px; font-size: 20px; }
   .reader-actions { gap: 5px; }.profile-select { min-width: 112px; width: 112px; height: 39px; }.profile-select select { padding-left: 8px; padding-right: 26px; font-size: 11px; }
   .reader-actions .icon-control { width: 39px; min-width: 39px; height: 39px; }.studio-link { width: 42px; min-width: 42px; min-height: 39px; gap: 4px; padding: 0; }.studio-link span, .studio-link svg:last-child { display: none; }
   .reader-nav { order: 3; width: 100%; height: 44px; gap: 24px; overflow-x: auto; }.reader-nav button { flex: 0 0 auto; font-size: 13px; }
-  .reader-main { padding: 21px 16px 25px; }.reader-intro { align-items: flex-start; flex-direction: column; gap: 13px; margin-bottom: 13px; }.reader-intro h1 { margin: 10px 0 7px; font-size: 35px; }.reader-intro p { font-size: 13px; }.refresh-button { margin: 0; min-height: 41px; }
+  .reader-main { padding: 21px 16px 25px; }.reader-intro { align-items: flex-start; flex-direction: column; gap: 13px; margin-bottom: 13px; }.reader-intro h1 { margin: 10px 0 7px; font-size: 32px; letter-spacing: -.05em; }.reader-intro p { font-size: 13px; }.refresh-button { margin: 0; min-height: 41px; }
   .category-nav { min-height: 53px; gap: 6px; }.category-nav button { min-height: 40px; padding: 0 11px; }.source-bar { min-height: 51px; flex-wrap: wrap; gap: 6px; }.source-detail, .story-count { font-size: 10px; }.story-count { margin-left: auto; }
   .lead-card { grid-template-columns: 1fr; }.lead-image { height: 195px; min-height: 195px; }.lead-copy { padding: 18px; }.lead-source { margin-top: 13px; }.lead-copy h2 { font-size: 27px; }.lead-copy > p { -webkit-line-clamp: 3; }
   .list-title { margin-top: 25px; }.list-title h2 { font-size: 23px; }.list-title span { font-size: 10px; }
