@@ -100,17 +100,35 @@ export default function App() {
   const isLive = feed?.source_mode === 'live' || feed?.source_mode === 'live_cached'
   const routeKey = workspace === 'studio' ? `studio-${studioPage}` : `reader-${readerPage}`
 
-  const loadFeed = useCallback(async () => {
+  const loadFeed = useCallback(async (options: { forceRefresh?: boolean; previousIds?: Set<string> } = {}) => {
+    const { forceRefresh = false, previousIds = new Set<string>() } = options
     const requestId = ++requestCount.current
     setBusy(true); setError('')
+    setNotice(forceRefresh ? 'Checking connected news sources for new headlines…' : '')
     const apiTab = tab === 'headlines' || preferencesByProfile[profileId]?.personalized === false ? 'trending' : 'for-you'
     try {
-      const response = await fetch(`${API}/api/feed?profile_id=${profileId}&tab=${apiTab}&category=${category}&limit=10`)
+      const params = new URLSearchParams({ profile_id: profileId, tab: apiTab, category, limit: '10' })
+      if (forceRefresh) params.set('refresh', 'true')
+      const response = await fetch(`${API}/api/feed?${params}`, { cache: forceRefresh ? 'no-store' : 'default' })
       if (!response.ok) throw new Error('Could not load the feed.')
       const nextFeed: Feed = await response.json()
-      if (requestId === requestCount.current) setFeed(nextFeed)
+      if (requestId === requestCount.current) {
+        setFeed(nextFeed)
+        if (forceRefresh) {
+          const newCount = nextFeed.articles.filter((article) => !previousIds.has(article.id)).length
+          const message = nextFeed.source_mode !== 'live'
+            ? nextFeed.source_message
+            : newCount
+              ? `Feed refreshed with ${newCount} new headline${newCount === 1 ? '' : 's'}.`
+              : 'News sources checked. No new headlines were returned.'
+          setNotice(message)
+        }
+      }
     } catch {
-      if (requestId === requestCount.current) setError('The NewsRank API is not responding. Start the backend and try again.')
+      if (requestId === requestCount.current) {
+        setError('The NewsRank API is not responding. Start the backend and try again.')
+        if (forceRefresh) setNotice('Could not refresh the news sources; the feed was not updated.')
+      }
     } finally { if (requestId === requestCount.current) setBusy(false) }
   }, [profileId, tab, category, preferencesByProfile])
 
@@ -221,12 +239,12 @@ export default function App() {
             <div><div className="eyebrow">YOUR NEWS EXPERIENCE</div><h1 ref={headingRef} tabIndex={-1}>{pageTitle}</h1>
               <p>{tab === 'headlines' ? 'Browse publisher headlines by topic, with each story linked to its original source.' : 'A quieter, more relevant way to discover stories.'}</p>
             </div>
-            <button className="button secondary refresh-button" onClick={() => void loadFeed()} disabled={busy}><RefreshCw size={16} className={busy ? 'spin' : ''} />Refresh feed</button>
+            <button className="button secondary refresh-button" onClick={() => void loadFeed({ forceRefresh: true, previousIds: new Set(feed?.articles.map((article) => article.id) || []) })} disabled={busy}><RefreshCw size={16} className={busy ? 'spin' : ''} />{busy ? 'Checking sources…' : 'Refresh feed'}</button>
           </section>
           <CategoryNav category={category} setCategory={setCategory} />
           <SourceBar feed={feed} count={stories.length} personalized={preferences.personalized} />
           {notice && <div className="notice-box reader-notice" role="status">{notice}</div>}
-          {error && <StateCard title="Feed unavailable" message={error} action="Try again" onAction={() => void loadFeed()} error />}
+          {error && <StateCard title="Feed unavailable" message={error} action="Try again" onAction={() => void loadFeed({ forceRefresh: true, previousIds: new Set(feed?.articles.map((article) => article.id) || []) })} error />}
           {busy && !error && <StateCard title="Gathering your stories" message="Checking connected news sources and your local profile." loading />}
           {!busy && !error && !stories.length && <StateCard title="No stories in this view" message={hidden.length ? 'All stories in this response are hidden for this profile.' : 'There are no articles available for this category yet.'} />}
           {!busy && !error && stories.length > 0 && <div className="reader-grid">

@@ -48,13 +48,13 @@ _CATEGORIES = {
 _TONES = {"general": "amber", "world": "amber", "business": "gold", "technology": "violet", "science": "indigo", "health": "rose", "sports": "green", "entertainment": "rose"}
 
 
-def fetch_headlines(category: str) -> tuple[list[dict], str]:
+def fetch_headlines(category: str, *, force_refresh: bool = False) -> tuple[list[dict], str]:
     """Return normalized headlines and a source state without exposing API errors."""
     category = category if category in _CATEGORIES else "general"
     now = time.monotonic()
     with _cache_lock:
         cached = _cache.get(category)
-        if cached and now - cached[0] < CACHE_SECONDS:
+        if cached and not force_refresh and now - cached[0] < CACHE_SECONDS:
             return [dict(article) for article in cached[1]], "live"
         if _retry_after.get(category, 0) > now:
             if cached and now - cached[0] < STALE_SECONDS:

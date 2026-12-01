@@ -178,6 +178,7 @@ def feed(
     tab: Annotated[str, Query(pattern="^(for-you|trending)$")] = "for-you",
     limit: Annotated[int, Query(ge=1, le=20)] = 10,
     category: Annotated[str, Query(pattern="^(personalized|all|world|business|technology|science|health|sports|entertainment)$")] = "personalized",
+    refresh: bool = False,
 ):
     with connect() as db:
         profile = db.execute("SELECT id FROM profiles WHERE id=?", (profile_id,)).fetchone()
@@ -191,7 +192,7 @@ def feed(
         news_category = "general" if tab == "trending" or profile_id == "new" else profile_id
     else:
         news_category = "general" if category == "all" else category
-    candidates, state = fetch_headlines(news_category)
+    candidates, state = fetch_headlines(news_category, force_refresh=refresh)
     if candidates:
         source_mode = "live_cached" if state == "stale" else "live"
         providers = list(dict.fromkeys(item.get("provider_name", "News provider") for item in candidates))
