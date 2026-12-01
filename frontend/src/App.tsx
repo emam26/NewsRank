@@ -100,7 +100,6 @@ export default function App() {
   const profile = profiles.find((item) => item.id === profileId)
   const stories = (feed?.articles || []).filter((story) => !hidden.includes(story.id))
   feedRef.current = feed
-  const isLive = feed?.source_mode === 'live' || feed?.source_mode === 'live_cached'
   const routeKey = workspace === 'studio' ? `studio-${studioPage}` : `reader-${readerPage}`
 
   const loadFeed = useCallback(async (options: { forceRefresh?: boolean; previousIds?: Set<string> } = {}) => {
@@ -252,9 +251,9 @@ export default function App() {
           {!busy && !error && !stories.length && <StateCard title="No stories in this view" message={hidden.length ? 'All stories in this response are hidden for this profile.' : 'There are no articles available for this category yet.'} />}
           {!busy && !error && stories.length > 0 && <div className="reader-grid">
             <section className="feed-column" aria-label="News feed">
-              <LeadStory story={stories[0]} live={isLive} saved={saved.some((item) => item.id === stories[0].id)} onOpen={() => void openStory(stories[0])} onSave={() => toggleSaved(stories[0])} />
+              <LeadStory story={stories[0]} saved={saved.some((item) => item.id === stories[0].id)} onOpen={() => void openStory(stories[0])} onSave={() => toggleSaved(stories[0])} />
               <div className="list-title"><h2>More {tab === 'headlines' ? 'headlines' : 'to explore'}</h2><span>{Math.max(0, stories.length - 1)} stories</span></div>
-              <div className="story-list">{stories.slice(1).map((story) => <StoryRow key={story.id} story={story} live={isLive} saved={saved.some((item) => item.id === story.id)} onOpen={() => void openStory(story)} onSave={() => toggleSaved(story)} />)}</div>
+              <div className="story-list">{stories.slice(1).map((story) => <StoryRow key={story.id} story={story} saved={saved.some((item) => item.id === story.id)} onOpen={() => void openStory(story)} onSave={() => toggleSaved(story)} />)}</div>
               <div className="feed-footer"><Sparkles size={19} /><div><strong>Your feed adapts to your interactions.</strong><span>Preview openings and publisher clicks update this local profile. Neither means the article was read.</span></div><span>{profile?.history_count || 0} INTERACTIONS <ArrowDownRight size={14} /></span></div>
             </section>
             <ReaderRail profile={profile} profileId={profileId} historyCount={profile?.history_count || 0} savedCount={saved.length} feed={feed} setPreferences={() => setRoute('preferences')} openStudio={() => setWorkspace('studio')} />
@@ -276,8 +275,8 @@ export default function App() {
       <div className="dialog-content">
         <div className="story-meta"><strong>{selected.category}</strong><span>·</span><span>{selected.source_name || selected.subcategory || 'Sample story'}</span><span>·</span><time title={selected.provider_name === 'GDELT' ? 'First seen by GDELT; shown in your local time' : 'Publisher-reported time; shown in your local time'} dateTime={selected.published_at || undefined}>{formatPublishedAt(selected.published_at, selected.provider_name)}</time></div>
         <h2 id="story-dialog-title">{selected.title}</h2>
-        {!selected.source_name && selected.summary && <p className="dialog-summary">{selected.summary}</p>}
-        <div className="reason-box"><Sparkles size={17} /><span>{selected.reason || 'From provider top headlines'}. This is a feed explanation, not a model score.</span></div>
+        {selected.summary && <p className="dialog-summary">{selected.summary}</p>}
+        {isPersonalizedReason(selected.reason) && <div className="reason-box"><Sparkles size={17} /><span>{selected.reason}. This is a feed explanation, not a model score.</span></div>}
         <p className="source-explainer">{selected.url
           ? `This publisher headline was supplied through ${selected.provider_name || 'a news provider'}. NewsRank links to the publisher’s original report and does not independently fact-check it.`
           : 'This is original sample copy from the NewsRank repository, not a real publisher article.'}</p>
@@ -329,18 +328,18 @@ function StoryImage({ story, className = '' }: { story: Story; className?: strin
   </div>
 }
 
-function LeadStory({ story, live, saved, onOpen, onSave }: { story: Story; live: boolean; saved: boolean; onOpen: () => void; onSave: () => void }) {
+function LeadStory({ story, saved, onOpen, onSave }: { story: Story; saved: boolean; onOpen: () => void; onSave: () => void }) {
   return <article className="lead-card"><StoryImage story={story} className="lead-image" /><div className="lead-copy">
     <div className="story-meta"><strong>{story.category}</strong><span>·</span><span>{story.source_name || story.subcategory || 'Sample story'}</span><span>·</span><time title={story.provider_name === 'GDELT' ? 'First seen by GDELT; shown in your local time' : 'Publisher-reported time; shown in your local time'} dateTime={story.published_at || undefined}>{formatPublishedAt(story.published_at, story.provider_name)}</time></div>
-    <div className="lead-source">{story.source_name ? `FROM ${story.source_name}` : 'ORIGINAL NEWSRANK SAMPLE'}</div>
-    <h2>{story.title}</h2><p>{story.source_name ? 'Open the publisher’s original report for details.' : story.summary || (live ? 'Open the publisher’s original report for details.' : 'An original sample story from the NewsRank demo catalog.')}</p>
-    <div className="lead-reason"><Sparkles size={16} />{story.reason || (live ? 'Top headline from the news provider' : 'Original sample catalog order')}</div>
+    {!story.source_name && <div className="lead-source">ORIGINAL NEWSRANK SAMPLE</div>}
+    <h2>{story.title}</h2>{story.summary && <p>{story.summary}</p>}
+    {isPersonalizedReason(story.reason) && <div className="lead-reason"><Sparkles size={16} />{story.reason}</div>}
     <div className="lead-actions"><button className="button primary" onClick={onOpen}>Read preview <ArrowRight size={15} /></button><button className="button icon-control" aria-label={saved ? 'Remove saved story' : 'Save story'} aria-pressed={saved} onClick={onSave}><Bookmark size={17} fill={saved ? 'currentColor' : 'none'} /></button></div>
   </div></article>
 }
 
-function StoryRow({ story, live, saved, onOpen, onSave }: { story: Story; live: boolean; saved: boolean; onOpen: () => void; onSave: () => void }) {
-  return <article className="story-row"><button className="row-open" onClick={onOpen} aria-label={`Read preview: ${story.title}`}><StoryImage story={story} className="row-image" /><span className="row-copy"><span className="story-meta"><strong>{story.category}</strong><span>·</span><span>{story.source_name || story.subcategory || 'Sample story'}</span><span>·</span><time title={story.provider_name === 'GDELT' ? 'First seen by GDELT; shown in your local time' : 'Publisher-reported time; shown in your local time'} dateTime={story.published_at || undefined}>{formatPublishedAt(story.published_at, story.provider_name)}</time></span><strong className="row-title">{story.title}</strong><span className="row-summary">{story.source_name ? 'Open the publisher’s original report for details.' : story.summary || 'Original sample story from NewsRank.'}</span><span className="row-reason"><Sparkles size={13} />{story.reason || (live ? 'Top headline from the news provider' : 'Original sample catalog order')}</span></span></button><button className="button icon-control row-save" aria-label={saved ? 'Remove saved story' : 'Save story'} aria-pressed={saved} onClick={onSave}><Bookmark size={17} fill={saved ? 'currentColor' : 'none'} /></button></article>
+function StoryRow({ story, saved, onOpen, onSave }: { story: Story; saved: boolean; onOpen: () => void; onSave: () => void }) {
+  return <article className="story-row"><button className="row-open" onClick={onOpen} aria-label={`Read preview: ${story.title}`}><StoryImage story={story} className="row-image" /><span className="row-copy"><span className="story-meta"><strong>{story.category}</strong><span>·</span><span>{story.source_name || story.subcategory || 'Sample story'}</span><span>·</span><time title={story.provider_name === 'GDELT' ? 'First seen by GDELT; shown in your local time' : 'Publisher-reported time; shown in your local time'} dateTime={story.published_at || undefined}>{formatPublishedAt(story.published_at, story.provider_name)}</time></span><strong className="row-title">{story.title}</strong>{story.summary && <span className="row-summary">{story.summary}</span>}{isPersonalizedReason(story.reason) && <span className="row-reason"><Sparkles size={13} />{story.reason}</span>}</span></button><button className="button icon-control row-save" aria-label={saved ? 'Remove saved story' : 'Save story'} aria-pressed={saved} onClick={onSave}><Bookmark size={17} fill={saved ? 'currentColor' : 'none'} /></button></article>
 }
 
 function ReaderRail({ profile, profileId, historyCount, savedCount, feed, setPreferences, openStudio }: {
@@ -373,7 +372,7 @@ function LibraryPage({ headingRef, libraryTab, setLibraryTab, saved, history, hi
       {libraryTab === 'history' && historyStatus === 'loading' && <StateCard title="Loading history" message="Reading this profile’s local interaction log." loading />}
       {libraryTab === 'history' && historyStatus === 'error' && <StateCard title="History unavailable" message="The local NewsRank API could not load interaction history." />}
       {empty && <div className="library-empty"><span className="empty-icon"><Bookmark size={19} /></span><strong>{libraryTab === 'saved' ? 'No saved stories yet' : 'No recent activity yet'}</strong><p>{libraryTab === 'saved' ? 'Save stories you want to revisit.' : 'Preview openings and publisher clicks appear here. They are not proof of reading.'}</p><button className="button primary" onClick={() => setRoute('feed')}>Explore your feed</button></div>}
-      {!empty && libraryTab === 'saved' && <div className="library-list">{saved.map((story) => <StoryRow key={story.id} story={story} live={!!story.source_name} saved onOpen={() => onOpen(story, story.impression_id)} onSave={() => onSave(story)} />)}</div>}
+      {!empty && libraryTab === 'saved' && <div className="library-list">{saved.map((story) => <StoryRow key={story.id} story={story} saved onOpen={() => onOpen(story, story.impression_id)} onSave={() => onSave(story)} />)}</div>}
       {!empty && libraryTab === 'history' && historyStatus === 'ready' && <div className="history-list">{history.map((entry, index) => <button className="history-item" key={`${entry.happened_at}-${index}`} onClick={() => onOpen(entry.article, entry.impression_id || undefined)}><span className="history-type"><Clock3 size={14} />{eventLabel(entry.event_type)}</span><strong>{entry.article.title || entry.article.id}</strong><span>{entry.article.category || 'Story'} · {formatDateTime(entry.happened_at)}</span></button>)}</div>}
       <div className="notice-box library-notice"><Info size={16} />Saved stories and hidden states stay in this browser. History is stored in local SQLite; an interaction does not mean an article was read.</div>
     </main><ReaderRail profile={profile} profileId={profileId} historyCount={historyCount} savedCount={savedCount} feed={feed} setPreferences={setPreferences} openStudio={openStudio} /></div>
@@ -553,6 +552,7 @@ function formatPublishedAt(value?: string, provider?: string) {
     ? `${prefix} ${dateLabel}, ${date.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })}`
     : `${prefix} ${dateLabel} · time not provided`
 }
+function isPersonalizedReason(reason?: string) { return Boolean(reason && !reason.toLowerCase().includes('provider') && !reason.toLowerCase().includes('demo')) }
 function formatDateTime(value?: string) { if (!value) return 'Date not available'; const date = new Date(value); return Number.isNaN(date.getTime()) ? 'Date not available' : date.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) }
 function eventLabel(value: string) { return value === 'publisher_click' ? 'Publisher link opened' : value === 'preview_open' || value === 'legacy_preview' ? 'Preview opened' : 'Demo seed interaction' }
 function formatMetric(value?: number | null) { return value == null || !Number.isFinite(value) ? '—' : value.toFixed(3) }
