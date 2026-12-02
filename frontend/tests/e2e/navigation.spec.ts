@@ -25,7 +25,7 @@ const smokeFeed = {
   ],
 }
 
-async function stubApi(page: Page, withMore = false) {
+async function stubApi(page: Page, withMore = false, withExposureFlags = false, allExposed = false) {
   let exposureCount = 0
   const feedRequests: URL[] = []
   const exposureImpressions: string[] = []
@@ -43,10 +43,15 @@ async function stubApi(page: Page, withMore = false) {
         const country = requestUrl.searchParams.get('country') || undefined
         if (requestUrl.searchParams.has('cursor') && withMore) {
           cursorImpressions.push(impressionId)
-          const article = { ...smokeFeed.articles[0], id: 'playwright-story-2', title: 'Second paged story' }
+          const article = { ...smokeFeed.articles[0], id: 'playwright-story-2', title: 'Second paged story', previously_exposed: withExposureFlags ? false : undefined }
           body = { ...smokeFeed, country, impression_id: impressionId, articles: [{ ...article, impression_id: impressionId }], has_more: false, next_cursor: null }
         } else {
-          body = { ...smokeFeed, country, impression_id: impressionId, articles: smokeFeed.articles.map((article) => ({ ...article, impression_id: impressionId })), has_more: withMore, next_cursor: withMore ? 'snapshot:20' : null }
+          const articles = withExposureFlags
+            ? allExposed
+              ? Array.from({ length: 20 }, (_, index) => ({ ...smokeFeed.articles[0], id: `previously-exposed-${index}`, title: `Previously exposed story ${index}`, previously_exposed: true }))
+              : [{ ...smokeFeed.articles[0], previously_exposed: true }, { ...smokeFeed.articles[0], id: 'playwright-story-new', title: 'No prior exposure story', previously_exposed: false }]
+            : smokeFeed.articles
+          body = { ...smokeFeed, country, impression_id: impressionId, articles: articles.map((article) => ({ ...article, impression_id: impressionId })), has_more: withMore, next_cursor: withMore ? 'snapshot:20' : null }
         }
         break
       case '/api/profiles':
@@ -128,6 +133,31 @@ test('loads the Reader, opens Model Studio, and returns to the Reader', async ({
 
   await page.getByRole('button', { name: 'Reader', exact: true }).click()
   await expect(page.getByRole('heading', { name: 'Good reading starts here.' })).toBeVisible()
+})
+
+test('filters to stories without a prior viewport exposure', async ({ page }) => {
+  await stubApi(page, false, true)
+  await page.goto('/')
+
+  await expect(page.getByText('Previously in view', { exact: true })).toBeVisible()
+  await page.getByRole('button', { name: /No recorded exposure/ }).click()
+
+  await expect(page.getByRole('heading', { name: 'No prior exposure story' })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'Playwright smoke test story' })).toHaveCount(0)
+  await expect(page.getByRole('button', { name: /No recorded exposure/ })).toHaveAttribute('aria-pressed', 'true')
+})
+
+test('keeps an empty exposure filter from auto-loading pages', async ({ page }) => {
+  const tracking = await stubApi(page, true, true, true)
+  await page.goto('/')
+  await page.getByRole('button', { name: /No recorded exposure/ }).click()
+  await expect(page.getByText('No stories without recorded exposure', { exact: true })).toBeVisible()
+  await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight))
+  await page.waitForTimeout(300)
+  expect(tracking.feedRequests.some((url) => url.searchParams.has('cursor'))).toBe(false)
+
+  await page.getByRole('button', { name: 'Load more stories' }).click()
+  await expect(page.getByRole('heading', { name: 'Second paged story' })).toBeVisible()
 })
 
 test('records one viewport exposure after a story card remains visible', async ({ page }) => {

@@ -1,5 +1,5 @@
 from newsrank import api
-from uuid import uuid4
+from uuid import UUID, uuid4
 from fastapi import HTTPException
 import pytest
 
@@ -47,6 +47,32 @@ def test_live_headlines_keep_attribution_and_persist_click_interest(tmp_path, mo
     assert after_click["ranking_mode"] == "content_heuristic"
     assert after_click["ranker_fallback"] is False
     assert after_click["ranking_fallback_reason"] == "live_domain_qualification_required"
+
+
+def test_feed_marks_prior_exposures_per_profile_and_clear_history_resets_them(tmp_path, monkeypatch):
+    monkeypatch.setattr(api, "DB_PATH", tmp_path / "exposure-filter.sqlite")
+    story = {
+        "id": "exposure-filter-story", "category": "Technology", "title": "A stable story",
+        "url": "https://example.org/stable-story", "source_name": "Example News", "provider_rank": 0,
+    }
+    monkeypatch.setattr(api, "fetch_headlines", lambda _category, *, country="", force_refresh=False: ([story], "live"))
+    api.initialize_db()
+
+    first = api.feed(profile_id="new", category="all", limit=10)
+    assert first["articles"][0]["previously_exposed"] is False
+    exposure = api.ExposureRequest(
+        event_id=uuid4(), impression_id=UUID(first["impression_id"]), profile_id="new", article_id=story["id"]
+    )
+    assert api.record_exposure(exposure)["ok"] is True
+
+    next_feed = api.feed(profile_id="new", category="all", limit=10)
+    another_profile = api.feed(profile_id="technology", category="all", limit=10)
+    assert next_feed["articles"][0]["previously_exposed"] is True
+    assert another_profile["articles"][0]["previously_exposed"] is False
+
+    api.clear_interaction_history(profile_id="new")
+    cleared_feed = api.feed(profile_id="new", category="all", limit=10)
+    assert cleared_feed["articles"][0]["previously_exposed"] is False
 
 
 def test_results_endpoint_distinguishes_missing_output_from_error(tmp_path, monkeypatch):

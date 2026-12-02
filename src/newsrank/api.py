@@ -129,6 +129,20 @@ def _feed_snapshot_page(snapshot_id: str, snapshot: dict, offset: int, limit: in
     return page, next_cursor, has_more
 
 
+def _mark_previously_exposed(articles: list[dict], profile_id: str, snapshot_started_at: str) -> list[dict]:
+    article_ids = list(dict.fromkeys(article["id"] for article in articles if article.get("id")))
+    if not article_ids:
+        return [{**article, "previously_exposed": False} for article in articles]
+    placeholders = ",".join("?" for _ in article_ids)
+    with connect() as db:
+        rows = db.execute(
+            f"SELECT DISTINCT article_id FROM exposures WHERE profile_id=? AND created_at<? AND article_id IN ({placeholders})",
+            (profile_id, snapshot_started_at, *article_ids),
+        ).fetchall()
+    previously_exposed = {row[0] for row in rows}
+    return [{**article, "previously_exposed": article["id"] in previously_exposed} for article in articles]
+
+
 def _stored_article(article: dict) -> dict:
     """Keep only headline metadata in local impression history; never store article bodies."""
     allowed = ("id", "title", "category", "subcategory", "source_name", "provider_name", "url", "image_url", "published_at", "tone", "reason")
@@ -144,6 +158,7 @@ def initialize_db() -> None:
         db.execute("CREATE TABLE IF NOT EXISTS events (event_id TEXT PRIMARY KEY, impression_id TEXT NOT NULL, profile_id TEXT NOT NULL, article_id TEXT NOT NULL, event_type TEXT NOT NULL CHECK (event_type IN ('preview_open', 'publisher_click')), created_at TEXT NOT NULL, article_data TEXT NOT NULL, FOREIGN KEY (impression_id, article_id) REFERENCES impression_items(impression_id, article_id) ON DELETE CASCADE)")
         db.execute("CREATE TABLE IF NOT EXISTS exposures (impression_id TEXT NOT NULL, article_id TEXT NOT NULL, event_id TEXT NOT NULL UNIQUE, profile_id TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY (impression_id, article_id), FOREIGN KEY (impression_id, article_id) REFERENCES impression_items(impression_id, article_id) ON DELETE CASCADE)")
         db.execute("CREATE INDEX IF NOT EXISTS events_profile_time ON events(profile_id, created_at)")
+        db.execute("CREATE INDEX IF NOT EXISTS exposures_profile_story_time ON exposures(profile_id, article_id, created_at)")
         db.execute("CREATE TABLE IF NOT EXISTS app_state (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
         click_columns = {row[1] for row in db.execute("PRAGMA table_info(clicks)")}
         if "article_data" not in click_columns:
@@ -284,6 +299,7 @@ def feed(
                 except Exception as error:
                     raise HTTPException(status_code=502, detail="The news provider could not load another page. Try again.") from error
                 known_ids = {article["id"] for article in snapshot["articles"]}
+                more_articles = _mark_previously_exposed(more_articles, profile_id, snapshot["snapshot_started_at"])
                 new_articles = [article for article in more_articles if article["id"] not in known_ids]
                 if new_articles:
                     if snapshot["is_live"]:
@@ -348,6 +364,8 @@ def feed(
             elif not country:
                 source_message = "Showing original sample stories. GDELT is enabled by default; add news provider keys or RSS feed URLs to your local .env for more sources."
 
+        snapshot_started_at = datetime.now(timezone.utc).isoformat()
+        candidates = _mark_previously_exposed(candidates, profile_id, snapshot_started_at)
         allowed_topics = {"world", "business", "technology", "science", "health", "sports", "entertainment"}
         selected_topics = {topic.strip().lower() for topic in preferred_topics.split(",") if topic.strip().lower() in allowed_topics}
         gnews_first_page_count = sum(item.get("provider_name") == "GNews" for item in candidates)
@@ -431,6 +449,7 @@ def feed(
         snapshot_id = _store_feed_snapshot(ranked_stories, metadata, {
             "news_category": news_category,
             "country": country,
+            "snapshot_started_at": snapshot_started_at,
             "next_gnews_page": next_gnews_page,
             "is_live": is_live,
             "ranking_context": {

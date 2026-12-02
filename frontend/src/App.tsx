@@ -27,6 +27,7 @@ type Story = {
   impression_id?: string
   byline?: string; minutes?: number; tone?: string; reason?: string
   source_name?: string; provider_name?: string; url?: string; image_url?: string; published_at?: string
+  previously_exposed?: boolean
   ranking_score?: number | null; ranking_features?: Record<string, number> | null; ranking_preference_boost?: number
 }
 type Profile = { id: string; name: string; description: string; history_count: number }
@@ -118,6 +119,7 @@ export default function App() {
   const [refreshingFeed, setRefreshingFeed] = useState(false)
   const [loadingMore, setLoadingMore] = useState(false)
   const [loadMoreError, setLoadMoreError] = useState('')
+  const [feedExposureFilter, setFeedExposureFilter] = useState<'all' | 'unexposed'>('all')
   const [busy, setBusy] = useState(true)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
@@ -139,6 +141,8 @@ export default function App() {
   const hidden = hiddenByProfile[profileId] || []
   const profile = profiles.find((item) => item.id === profileId)
   const stories = (feed?.articles || []).filter((story) => !hidden.includes(story.id))
+  const noExposureCount = stories.filter((story) => !story.previously_exposed).length
+  const visibleStories = feedExposureFilter === 'unexposed' ? stories.filter((story) => !story.previously_exposed) : stories
   feedRef.current = feed
   const routeKey = workspace === 'studio' ? `studio-${studioPage}` : `reader-${readerPage}`
 
@@ -251,11 +255,12 @@ export default function App() {
   useEffect(() => { void loadHistory() }, [loadHistory])
   useEffect(() => {
     const target = loadMoreSentinelRef.current
+    if (feedExposureFilter === 'unexposed' && stories.length > 0 && visibleStories.length === 0) return
     if (!target || busy || refreshingFeed || loadingMore || loadMoreError || error || !feed?.has_more) return
     const observer = new IntersectionObserver(([entry]) => { if (entry.isIntersecting) void loadMore() }, { rootMargin: '700px 0px' })
     observer.observe(target)
     return () => observer.disconnect()
-  }, [feed?.has_more, feed?.next_cursor, busy, refreshingFeed, loadingMore, loadMoreError, error, loadMore])
+  }, [feed?.has_more, feed?.next_cursor, busy, refreshingFeed, loadingMore, loadMoreError, error, feedExposureFilter, stories.length, visibleStories.length, loadMore])
   useEffect(() => { if (selected && dialogRef.current && !dialogRef.current.open) dialogRef.current.showModal() }, [selected])
   useEffect(() => {
     if (previousRoute.current !== routeKey) headingRef.current?.focus()
@@ -345,15 +350,21 @@ export default function App() {
       <CategoryNav category={category} setCategory={setCategory} country={preferences.country || ''} setCountry={(country) => updatePreferences({ country })} />
           <SourceBar feed={feed} count={stories.length} personalized={preferences.personalized} />
           {feed?.country && <div className="country-note" role="note">{feed.source_message}</div>}
+          {!busy && stories.length > 0 && <div className="exposure-filter" role="group" aria-label="Filter stories by prior exposure">
+            <button className={feedExposureFilter === 'all' ? 'active' : ''} aria-pressed={feedExposureFilter === 'all'} onClick={() => setFeedExposureFilter('all')}>All ({stories.length})</button>
+            <button className={feedExposureFilter === 'unexposed' ? 'active' : ''} aria-pressed={feedExposureFilter === 'unexposed'} onClick={() => setFeedExposureFilter('unexposed')}>No recorded exposure ({noExposureCount})</button>
+            <span>Previously in view means a card was at least half visible for one second; it does not mean it was read.</span>
+          </div>}
           {notice && <div className="notice-box reader-notice" role="status">{notice}</div>}
           {error && <StateCard title="Feed unavailable" message={error} action="Try again" onAction={() => void loadFeed({ forceRefresh: true, previousIds: new Set(feed?.articles.map((article) => article.id) || []) })} error />}
           {busy && !error && <StateCard title="Gathering your stories" message="Checking connected news sources and your local profile." loading />}
           {!busy && !error && !stories.length && <StateCard title={feed?.has_more ? loadMoreError ? 'More stories could not load' : 'Looking for more stories' : 'No stories in this view'} message={feed?.has_more ? loadMoreError || 'Checking the next page of current headlines.' : hidden.length ? 'All current stories are hidden for this profile.' : 'There are no articles available for this category yet.'} loading={feed?.has_more && !loadMoreError} />}
-          {!busy && !error && stories.length > 0 && <div className="reader-grid">
+          {!busy && !error && stories.length > 0 && visibleStories.length === 0 && <StateCard title="No stories without recorded exposure" message={feed?.has_more ? 'Load another page below to check for stories that have not been in view for this profile.' : 'Every currently available story has a recorded viewport exposure. This does not mean it was read.'} action={!feed?.has_more ? 'Show all stories' : undefined} onAction={() => setFeedExposureFilter('all')} />}
+          {!busy && !error && visibleStories.length > 0 && <div className="reader-grid">
             <section className="feed-column" aria-label="News feed">
-              <LeadStory story={stories[0]} saved={saved.some((item) => item.id === stories[0].id)} onOpen={() => void openStory(stories[0])} onSave={() => toggleSaved(stories[0])} profileId={profileId} impressionId={stories[0].impression_id || feed?.impression_id || ''} onExposure={recordExposure} />
-              <div className="list-title"><h2>More {tab === 'headlines' ? 'headlines' : 'to explore'}</h2><span>{Math.max(0, stories.length - 1)} stories</span></div>
-              <div className="story-list">{stories.slice(1).map((story) => <StoryRow key={story.id} story={story} saved={saved.some((item) => item.id === story.id)} onOpen={() => void openStory(story)} onSave={() => toggleSaved(story)} profileId={profileId} impressionId={story.impression_id || feed?.impression_id || ''} onExposure={recordExposure} />)}</div>
+              <LeadStory story={visibleStories[0]} saved={saved.some((item) => item.id === visibleStories[0].id)} onOpen={() => void openStory(visibleStories[0])} onSave={() => toggleSaved(visibleStories[0])} profileId={profileId} impressionId={visibleStories[0].impression_id || feed?.impression_id || ''} onExposure={recordExposure} />
+              <div className="list-title"><h2>More {tab === 'headlines' ? 'headlines' : 'to explore'}</h2><span>{Math.max(0, visibleStories.length - 1)} stories</span></div>
+              <div className="story-list">{visibleStories.slice(1).map((story) => <StoryRow key={story.id} story={story} saved={saved.some((item) => item.id === story.id)} onOpen={() => void openStory(story)} onSave={() => toggleSaved(story)} profileId={profileId} impressionId={story.impression_id || feed?.impression_id || ''} onExposure={recordExposure} />)}</div>
               <div className="feed-footer"><Sparkles size={19} /><div><strong>Your feed adapts to your interactions.</strong><span>Viewport exposure, preview openings, and publisher clicks are separate signals. None means the article was read.</span></div><span>{profile?.history_count || 0} INTERACTIONS <ArrowDownRight size={14} /></span></div>
             </section>
           </div>}
@@ -361,7 +372,7 @@ export default function App() {
             {loadingMore ? <span><LoaderCircle size={15} className="spin" /> Gathering more headlines…</span>
               : loadMoreError ? <><span>{loadMoreError}</span><button className="button secondary" onClick={() => loadMoreError.startsWith('This feed expired') ? void loadFeed({ forceRefresh: true }) : void loadMore()}>{loadMoreError.startsWith('This feed expired') ? 'Refresh feed' : 'Try again'}</button></>
               : feed?.has_more ? <button className="button secondary" onClick={() => void loadMore()}>Load more stories</button>
-              : stories.length > 0 ? <span>{feed?.source_mode === 'live' || feed?.source_mode === 'live_cached' ? 'You’re caught up with the current headlines from these sources.' : 'You’re caught up with the stories in this demo feed.'}</span>
+              : stories.length > 0 ? <span>{feedExposureFilter === 'unexposed' && !visibleStories.length ? 'No further stories without recorded exposure are available.' : feed?.source_mode === 'live' || feed?.source_mode === 'live_cached' ? 'You’re caught up with the current headlines from these sources.' : 'You’re caught up with the stories in this demo feed.'}</span>
               : null}
           </div>}
         </> : <LibraryPage
@@ -473,7 +484,7 @@ function useViewportExposure(articleId: string, impressionId: string, profileId:
 function LeadStory({ story, saved, onOpen, onSave, profileId = '', impressionId = '', onExposure }: { story: Story; saved: boolean; onOpen: () => void; onSave: () => void; profileId?: string; impressionId?: string; onExposure?: (articleId: string, impressionId: string) => void }) {
   const exposureRef = useViewportExposure(story.id, impressionId, profileId, onExposure)
   return <article ref={exposureRef} data-testid="story-card" data-article-id={story.id} className="lead-card"><StoryImage story={story} className="lead-image" /><div className="lead-copy">
-    <div className="story-meta"><strong>{story.category}</strong><span>·</span><span>{story.source_name || story.subcategory || 'Sample story'}</span><span>·</span><time title={story.provider_name === 'GDELT' ? 'First seen by GDELT; shown in your local time' : 'Publisher-reported time; shown in your local time'} dateTime={story.published_at || undefined}>{formatPublishedAt(story.published_at, story.provider_name)}</time></div>
+    <div className="story-meta"><strong>{story.category}</strong><span>·</span><span>{story.source_name || story.subcategory || 'Sample story'}</span><span>·</span><time title={story.provider_name === 'GDELT' ? 'First seen by GDELT; shown in your local time' : 'Publisher-reported time; shown in your local time'} dateTime={story.published_at || undefined}>{formatPublishedAt(story.published_at, story.provider_name)}</time>{story.previously_exposed && <span className="exposure-badge">Previously in view</span>}</div>
     {!story.source_name && <div className="lead-source">ORIGINAL NEWSRANK SAMPLE</div>}
     <h2>{story.title}</h2>{story.summary && <p>{story.summary}</p>}
     {isPersonalizedReason(story.reason) && <div className="lead-reason"><Sparkles size={16} />{story.reason}</div>}
@@ -483,7 +494,7 @@ function LeadStory({ story, saved, onOpen, onSave, profileId = '', impressionId 
 
 function StoryRow({ story, saved, onOpen, onSave, profileId = '', impressionId = '', onExposure }: { story: Story; saved: boolean; onOpen: () => void; onSave: () => void; profileId?: string; impressionId?: string; onExposure?: (articleId: string, impressionId: string) => void }) {
   const exposureRef = useViewportExposure(story.id, impressionId, profileId, onExposure)
-  return <article ref={exposureRef} data-testid="story-card" data-article-id={story.id} className="story-row"><button className="row-open" onClick={onOpen} aria-label={`Read preview: ${story.title}`}><StoryImage story={story} className="row-image" /><span className="row-copy"><span className="story-meta"><strong>{story.category}</strong><span>·</span><span>{story.source_name || story.subcategory || 'Sample story'}</span><span>·</span><time title={story.provider_name === 'GDELT' ? 'First seen by GDELT; shown in your local time' : 'Publisher-reported time; shown in your local time'} dateTime={story.published_at || undefined}>{formatPublishedAt(story.published_at, story.provider_name)}</time></span><strong className="row-title">{story.title}</strong>{story.summary && <span className="row-summary">{story.summary}</span>}{isPersonalizedReason(story.reason) && <span className="row-reason"><Sparkles size={13} />{story.reason}</span>}</span></button><button className="button icon-control row-save" aria-label={saved ? 'Remove saved story' : 'Save story'} aria-pressed={saved} onClick={onSave}><Bookmark size={17} fill={saved ? 'currentColor' : 'none'} /></button></article>
+  return <article ref={exposureRef} data-testid="story-card" data-article-id={story.id} className="story-row"><button className="row-open" onClick={onOpen} aria-label={`Read preview: ${story.title}`}><StoryImage story={story} className="row-image" /><span className="row-copy"><span className="story-meta"><strong>{story.category}</strong><span>·</span><span>{story.source_name || story.subcategory || 'Sample story'}</span><span>·</span><time title={story.provider_name === 'GDELT' ? 'First seen by GDELT; shown in your local time' : 'Publisher-reported time; shown in your local time'} dateTime={story.published_at || undefined}>{formatPublishedAt(story.published_at, story.provider_name)}</time>{story.previously_exposed && <span className="exposure-badge">Previously in view</span>}</span><strong className="row-title">{story.title}</strong>{story.summary && <span className="row-summary">{story.summary}</span>}{isPersonalizedReason(story.reason) && <span className="row-reason"><Sparkles size={13} />{story.reason}</span>}</span></button><button className="button icon-control row-save" aria-label={saved ? 'Remove saved story' : 'Save story'} aria-pressed={saved} onClick={onSave}><Bookmark size={17} fill={saved ? 'currentColor' : 'none'} /></button></article>
 }
 
 function LibraryPage({ headingRef, libraryTab, setLibraryTab, saved, history, historyStatus, historyCount, onOpen, onSave, setRoute }: {

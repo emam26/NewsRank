@@ -66,6 +66,11 @@ button:disabled { cursor: not-allowed; opacity: .55; }
 .source-detail, .story-count { color: var(--muted); font-size: 12px; }
 .story-count { margin-left: auto; }
 .country-note { margin: -6px 0 12px; color: var(--muted); font-size: 11px; line-height: 1.45; }
+.exposure-filter { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin: 0 0 16px; }
+.exposure-filter button { min-height: 34px; border: 1px solid var(--line); border-radius: 6px; padding: 0 10px; background: #fff; color: #59655e; font-size: 11px; font-weight: 700; }
+.exposure-filter button.active { border-color: #344b3c; background: #344b3c; color: #fff; }
+.exposure-filter > span { margin-left: 4px; color: var(--muted); font-size: 10px; line-height: 1.4; }
+.exposure-badge { border-radius: 4px; padding: 3px 6px; background: #edf2eb; color: #405d49; font-size: 9px; font-weight: 700; }
 .reader-notice { margin: 0 0 14px; }
 .reader-grid, .library-grid { width: min(100%, 1000px); margin: 0 auto; }
 .feed-column { min-width: 0; }
@@ -273,6 +278,7 @@ button:disabled { cursor: not-allowed; opacity: .55; }
   .reader-actions .icon-control { width: 39px; min-width: 39px; height: 39px; }.studio-link { width: 42px; min-width: 42px; min-height: 39px; gap: 4px; padding: 0; }.studio-link span, .studio-link svg:last-child { display: none; }
   .reader-nav { order: 3; width: 100%; height: 44px; gap: 24px; overflow-x: auto; }.reader-nav button { flex: 0 0 auto; font-size: 13px; }
   .reader-main { padding: 21px 16px 25px; }.reader-intro { align-items: flex-start; flex-direction: column; gap: 13px; margin-bottom: 13px; }.reader-intro h1 { margin: 10px 0 7px; font-size: 32px; letter-spacing: -.05em; }.reader-intro p { font-size: 13px; }.refresh-button { margin: 0; min-height: 41px; }
+  .exposure-filter { gap: 5px; }.exposure-filter button { min-height: 38px; padding: 0 9px; font-size: 10px; }.exposure-filter > span { flex-basis: 100%; margin: 2px 0 0; }
   .category-nav { min-height: 53px; gap: 6px; }.category-nav button { min-height: 40px; padding: 0 11px; }.country-filter { gap: 5px; font-size: 10px; }.country-filter select { max-width: 135px; min-height: 38px; padding: 0 7px; font-size: 10px; }.source-bar { min-height: 51px; flex-wrap: wrap; gap: 6px; }.source-detail, .story-count { font-size: 10px; }.story-count { margin-left: auto; }
   .lead-card { grid-template-columns: 1fr; }.lead-image { height: 195px; min-height: 195px; }.lead-copy { padding: 18px; }.lead-source { margin-top: 13px; }.lead-copy h2 { font-size: 27px; }.lead-copy > p { -webkit-line-clamp: 3; }
   .list-title { margin-top: 25px; }.list-title h2 { font-size: 23px; }.list-title span { font-size: 10px; }
