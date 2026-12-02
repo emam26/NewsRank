@@ -13,7 +13,7 @@ Build a small, interview-ready news recommender. The demo feed uses original sam
 - LightGBM artifacts use native text serialization plus a manifest; serving verifies the manifest, feature names/version, and SHA-256 before loading. Health reflects actual validation. The learned ranker stays disabled on live publisher headlines; provider order or the deterministic heuristic is used.
 - Offline MIND and demo serving now share title-only text input, but their encoders and IDF scopes differ and feature parity is not qualified. Keep the live learned-ranker gate closed until feature values are validated on the live domain.
 - React + TypeScript client: `frontend/`.
-- Local development uses frontend `127.0.0.1:5174` and API `127.0.0.1:8001` to avoid colliding with the user's RoadInspect app on ports 5173 and 8000; keep Vite config, API default, CORS, README, and load-test default aligned.
+- Local development uses NewsRank frontend `127.0.0.1:5175`, browser-test frontend `127.0.0.1:5176`, and API `127.0.0.1:8001`. The user's Tandem app currently uses port 5174; keep NewsRank separate and align Vite config, Playwright config, API CORS, and README.
 - Shared candidate features live in `src/newsrank/features.py` and are used by offline ranking and serving.
 - MIND files, SQLite state, trained models, and generated results stay under ignored `data/` or `artifacts/` paths.
 - MIND data requires the user's acceptance of Microsoft's research license terms. Do not accept those terms on the user's behalf.

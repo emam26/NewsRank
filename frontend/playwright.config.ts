@@ -1,6 +1,6 @@
 import { defineConfig, devices } from '@playwright/test'
 
-const port = process.env.NEWSRANK_TEST_PORT || '5174'
+const port = process.env.NEWSRANK_TEST_PORT || '5176'
 const baseURL = `http://127.0.0.1:${port}`
 
 export default defineConfig({
