@@ -34,6 +34,7 @@ async function stubApi(page: Page, withMore = false, withExposureFlags = false, 
   const eventImpressions: string[] = []
   const feedbackEvents: string[] = []
   const searchRequests: { url: URL; body: Record<string, unknown> }[] = []
+  const searchExposureImpressions: string[] = []
   await page.route('http://127.0.0.1:8001/api/**', async (route) => {
     const { pathname } = new URL(route.request().url())
     const requestUrl = new URL(route.request().url())
@@ -60,13 +61,14 @@ async function stubApi(page: Page, withMore = false, withExposureFlags = false, 
       case '/api/search': {
         const requestBody = route.request().postDataJSON() as Record<string, unknown>
         searchRequests.push({ url: requestUrl, body: requestBody })
+        const searchImpressionId = `playwright-search-impression-${searchRequests.length}`
         body = {
-          impression_id: 'playwright-search-impression', profile_id: requestBody.profile_id,
+          impression_id: searchImpressionId, profile_id: requestBody.profile_id,
           surface: 'search', source_mode: 'live', source_message: 'Search results from GDELT.',
           country: requestBody.country || undefined, timespan: requestBody.timespan,
           articles: [
-            { ...smokeFeed.articles[0], id: 'search-story-1', title: `Search: ${requestBody.query}`, source_name: 'Example News', provider_name: 'GDELT', url: 'https://example.com/news', related_ids: ['search-story-2'] },
-            { ...smokeFeed.articles[0], id: 'search-story-2', title: 'A related report on the same issue', source_name: 'World Ledger', provider_name: 'GDELT', url: 'https://worldledger.example/report' },
+            { ...smokeFeed.articles[0], id: 'search-story-1', impression_id: searchImpressionId, title: `Search: ${requestBody.query}`, source_name: 'Example News', provider_name: 'GDELT', url: 'https://example.com/news', related_ids: ['search-story-2'] },
+            { ...smokeFeed.articles[0], id: 'search-story-2', impression_id: searchImpressionId, title: 'A related report on the same issue', source_name: 'World Ledger', provider_name: 'GDELT', url: 'https://worldledger.example/report' },
           ],
         }
         break
@@ -113,11 +115,23 @@ async function stubApi(page: Page, withMore = false, withExposureFlags = false, 
         body = { providers: [], recent_checks: [], history_scope: 'Test stub.' }
         break
       case '/api/engagement':
-        body = { served_items: 1, viewport_exposures: exposureCount, previewed_items: 0, publisher_clicked_items: 0, feedback_action_counts: { save: 1, unsave: 0, hide: 1, unhide: 0 }, exposure_rate: 0, note: 'Test stub.', position_funnel: [] }
+        body = {
+          served_items: 1, viewport_exposures: exposureCount, previewed_items: 0, publisher_clicked_items: 0,
+          feedback_action_counts: { save: 1, unsave: 0, hide: 1, unhide: 0 }, exposure_rate: 0, note: 'Test stub.', position_funnel: [],
+          surfaces: {
+            for_you: { served_items: 1, viewport_exposures: exposureCount, previewed_items: 0, publisher_clicked_items: 0, feedback_action_counts: { save: 1, unsave: 0, hide: 1, unhide: 0 }, exposure_rate: 0 },
+            headlines: { served_items: 0, viewport_exposures: 0, previewed_items: 0, publisher_clicked_items: 0, feedback_action_counts: { save: 0, unsave: 0, hide: 0, unhide: 0 }, exposure_rate: null },
+            search: { served_items: 3, viewport_exposures: 2, previewed_items: 1, publisher_clicked_items: 1, feedback_action_counts: { save: 0, unsave: 0, hide: 1, unhide: 0 }, exposure_rate: 0.67 },
+          },
+        }
         break
       case '/api/exposures':
         exposureCount += route.request().method() === 'POST' ? 1 : 0
-        if (route.request().method() === 'POST') exposureImpressions.push(route.request().postDataJSON().impression_id)
+        if (route.request().method() === 'POST') {
+          const impressionId = route.request().postDataJSON().impression_id
+          exposureImpressions.push(impressionId)
+          if (String(impressionId).startsWith('playwright-search-impression')) searchExposureImpressions.push(impressionId)
+        }
         body = { ok: true, duplicate: exposureCount > 1 }
         break
       case '/api/events':
@@ -139,7 +153,7 @@ async function stubApi(page: Page, withMore = false, withExposureFlags = false, 
       body: JSON.stringify(body),
     })
   })
-  return { exposureCount: () => exposureCount, feedRequests, exposureImpressions, cursorImpressions, eventImpressions, feedbackEvents, searchRequests }
+  return { exposureCount: () => exposureCount, feedRequests, exposureImpressions, cursorImpressions, eventImpressions, feedbackEvents, searchRequests, searchExposureImpressions }
 }
 
 test('loads the Reader, opens Model Studio, and returns to the Reader', async ({ page }) => {
@@ -151,7 +165,8 @@ test('loads the Reader, opens Model Studio, and returns to the Reader', async ({
 
   await page.getByRole('banner').getByRole('button', { name: 'Model Studio' }).click()
   await expect(page.getByRole('heading', { name: 'Model overview' })).toBeVisible()
-  await expect(page.getByRole('heading', { name: 'Save and hide feedback actions' })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'Recommendation save and hide actions' })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'Search activity' })).toBeVisible()
 
   await page.getByRole('button', { name: 'Reader', exact: true }).click()
   await expect(page.getByRole('heading', { name: 'Good reading starts here.' })).toBeVisible()
@@ -273,6 +288,8 @@ test('search uses a POST body and saved searches reopen from My library', async 
 
   await expect(page.getByRole('button', { name: 'Read preview: Search: climate policy' })).toBeVisible()
   await expect(page.getByText('Potentially related coverage', { exact: true })).toBeVisible()
+  await page.getByTestId('story-card').first().scrollIntoViewIfNeeded()
+  await expect.poll(() => tracking.searchExposureImpressions.length).toBeGreaterThan(0)
   expect(tracking.searchRequests).toHaveLength(1)
   expect(tracking.searchRequests[0].url.search).toBe('')
   expect(tracking.searchRequests[0].body).toMatchObject({ query: 'climate policy', timespan: '7d', profile_id: 'technology' })

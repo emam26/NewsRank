@@ -65,9 +65,15 @@ type ProviderCheck = {
   status?: 'ok' | 'empty' | 'error'; error_type?: string | null; article_count?: number; newest_story_at?: string | null
 }
 type SourceHealth = { providers: ProviderCheck[]; recent_checks: ProviderCheck[]; history_scope: string }
+type SurfaceEngagement = {
+  served_items: number; viewport_exposures: number; previewed_items: number; publisher_clicked_items: number
+  feedback_action_counts: { save: number; unsave: number; hide: number; unhide: number }
+  exposure_rate: number | null
+}
 type Engagement = {
   served_items: number; viewport_exposures: number; previewed_items: number; publisher_clicked_items: number
   feedback_action_counts?: { save: number; unsave: number; hide: number; unhide: number }
+  surfaces?: Record<string, SurfaceEngagement>
   exposure_rate: number | null; note: string
   position_funnel: { position: number; served: number; exposed: number; previewed: number; publisher_clicked: number }[]
 }
@@ -512,7 +518,7 @@ export default function App() {
                 <Bookmark size={15} />{savedSearches.some((item) => item.query.toLowerCase() === searchQuery.trim().toLowerCase() && item.country === (searchResults.country || '') && item.timespan === (searchResults.timespan === '7d' ? '7d' : '24h')) ? 'Saved search' : 'Save search'}
               </button></div>
             {searchResults.source_message && <p className="search-source-message">{searchResults.source_message}</p>}
-            {searchResults.articles.length ? <div className="search-results story-list">{searchResults.articles.map((story) => <StoryRow key={story.id} story={story} relatedStories={searchResults.articles} onOpenRelated={(related) => void openStory(related, related.impression_id || searchResults.impression_id)} saved={saved.some((item) => item.id === story.id)} onOpen={() => void openStory(story, story.impression_id || searchResults.impression_id)} onSave={() => toggleSaved(story, story.impression_id || searchResults.impression_id)} />)}</div>
+            {searchResults.articles.length ? <div className="search-results story-list">{searchResults.articles.map((story) => <StoryRow key={story.id} story={story} relatedStories={searchResults.articles} onOpenRelated={(related) => void openStory(related, related.impression_id || searchResults.impression_id)} saved={saved.some((item) => item.id === story.id)} onOpen={() => void openStory(story, story.impression_id || searchResults.impression_id)} onSave={() => toggleSaved(story, story.impression_id || searchResults.impression_id)} profileId={profileId} impressionId={story.impression_id || searchResults.impression_id} onExposure={recordExposure} />)}</div>
               : <StateCard title="No matching headlines" message="Try a shorter query or a wider time range. NewsRank does not fill search results with demo stories." />}
           </>}
         </> : <LibraryPage
@@ -763,6 +769,7 @@ function ModelStudio({ page, setPage, menuOpen, setMenuOpen, onOpenReader, onRef
 function OverviewScreen({ feed, source, modelState, reportState, apiState, metrics, metricsStatus, results, loadTest, engagement, onInspect }: {
   feed: Feed | null; source: string; modelState: string; reportState: string; apiState: string; metrics: Metrics | null; metricsStatus: LoadStatus; results: Results | null; loadTest: LoadTest | null; engagement: Engagement | null; onInspect: () => void
 }) {
+  const searchEngagement = engagement?.surfaces?.search
   return <>
     <EvidenceBanner><strong>Evidence boundary.</strong> No local evaluation artifact is attached unless the API reports measured results. Live headlines use provider order or a qualified content heuristic; the learned ranker is not enabled for them.</EvidenceBanner>
     <section className="studio-stat-grid">
@@ -786,7 +793,19 @@ function OverviewScreen({ feed, source, modelState, reportState, apiState, metri
     <div className="studio-two-col lower-panels"><section className="studio-card"><PanelTitle title="Current data modes" subtitle="Keep live and research evidence separate" />
       <KeyValue label="Reader feed" value={source} /><KeyValue label="Current ranker" value={feed?.ranking_mode || 'Not reported'} /><KeyValue label="Live learned model" value="Disabled pending qualification" /><KeyValue label="Offline dataset" value={results?.dataset || 'MIND-small · not attached'} />
     </section><section className="studio-card"><PanelTitle title="Local load test" subtitle="Values appear only after scripts/load_test.py has been run" />{loadTest?.available ? <><div className="metric-grid four"><Metric label="p50" value={formatMilliseconds(loadTest.p50_latency_ms)} /><Metric label="p95" value={formatMilliseconds(loadTest.p95_latency_ms)} /><Metric label="Throughput" value={loadTest.request_rate_per_second == null ? '—' : `${loadTest.request_rate_per_second.toFixed(2)} req/s`} /><Metric label="Error rate" value={loadTest.error_rate == null ? '—' : `${(loadTest.error_rate * 100).toFixed(2)}%`} /></div><p className="footnote">{loadTest.requests} requests · concurrency {loadTest.concurrency} · {loadTest.measurement || 'local run'}</p></> : <p className="footnote">{loadTest?.message || 'No local load-test report is attached.'}</p>}{metricsStatus === 'ready' && <p className="footnote">Current API process: {metrics?.requests ?? 0} request samples · p95 {formatMilliseconds(metrics?.p95_ms)}.</p>}</section></div>
-    {engagement && <section className="studio-card lower-panels"><PanelTitle title="Reader funnel" subtitle="Unique impression items with each recorded action" /><div className="metric-grid four"><Metric label="Served items" value={`${engagement.served_items}`} /><Metric label="Viewport exposures" value={`${engagement.viewport_exposures}`} /><Metric label="Previewed items" value={`${engagement.previewed_items}`} /><Metric label="Publisher-clicked items" value={`${engagement.publisher_clicked_items}`} /></div><p className="evidence-caption">{engagement.note} These local demo counts are descriptive and do not establish reader behavior.</p>{engagement.position_funnel.length > 0 && <div className="data-table-wrap"><table><thead><tr><th>Position</th><th>Served</th><th>Exposed</th><th>Previewed</th><th>Publisher clicked</th></tr></thead><tbody>{engagement.position_funnel.map((row) => <tr key={row.position}><td>{row.position}</td><td>{row.served}</td><td>{row.exposed}</td><td>{row.previewed}</td><td>{row.publisher_clicked}</td></tr>)}</tbody></table></div>}{engagement.feedback_action_counts && <div className="feedback-signals"><h3>Save and hide feedback actions</h3><div className="metric-grid four"><Metric label="Save" value={`${engagement.feedback_action_counts.save}`} /><Metric label="Unsave" value={`${engagement.feedback_action_counts.unsave}`} /><Metric label="Hide" value={`${engagement.feedback_action_counts.hide}`} /><Metric label="Unhide" value={`${engagement.feedback_action_counts.unhide}`} /></div><p className="evidence-caption">These are action counts, not current saved or hidden totals. They are excluded from history-based ranking.</p></div>}</section>}
+    {engagement && <>
+      <section className="studio-card lower-panels"><PanelTitle title="Recommendation feed funnel" subtitle="For You and Headlines only; Search engagement is separate" />
+        <div className="metric-grid four"><Metric label="Served items" value={`${engagement.served_items}`} /><Metric label="Viewport exposures" value={`${engagement.viewport_exposures}`} /><Metric label="Previewed items" value={`${engagement.previewed_items}`} /><Metric label="Publisher-clicked items" value={`${engagement.publisher_clicked_items}`} /></div>
+        <p className="evidence-caption">{engagement.note} These local demo counts are descriptive and do not establish reader behavior.</p>
+        {engagement.position_funnel.length > 0 && <div className="data-table-wrap"><table><thead><tr><th>Position</th><th>Served</th><th>Exposed</th><th>Previewed</th><th>Publisher clicked</th></tr></thead><tbody>{engagement.position_funnel.map((row) => <tr key={row.position}><td>{row.position}</td><td>{row.served}</td><td>{row.exposed}</td><td>{row.previewed}</td><td>{row.publisher_clicked}</td></tr>)}</tbody></table></div>}
+        {engagement.feedback_action_counts && <div className="feedback-signals"><h3>Recommendation save and hide actions</h3><div className="metric-grid four"><Metric label="Save" value={`${engagement.feedback_action_counts.save}`} /><Metric label="Unsave" value={`${engagement.feedback_action_counts.unsave}`} /><Metric label="Hide" value={`${engagement.feedback_action_counts.hide}`} /><Metric label="Unhide" value={`${engagement.feedback_action_counts.unhide}`} /></div><p className="evidence-caption">Action counts are signals, not current saved or hidden totals, and are excluded from ranking.</p></div>}
+      </section>
+      {searchEngagement && <section className="studio-card lower-panels"><PanelTitle title="Search activity" subtitle="Search impressions and actions are reported separately from recommendation performance" />
+        <div className="metric-grid four"><Metric label="Search impressions" value={`${searchEngagement.served_items}`} /><Metric label="Viewport exposures" value={`${searchEngagement.viewport_exposures}`} /><Metric label="Previewed items" value={`${searchEngagement.previewed_items}`} /><Metric label="Publisher clicks" value={`${searchEngagement.publisher_clicked_items}`} /></div>
+        <p className="evidence-caption">These descriptive local counts are not recommendation-quality metrics and do not establish that a story was read.</p>
+        <div className="feedback-signals"><h3>Search save and hide actions</h3><div className="metric-grid four"><Metric label="Save" value={`${searchEngagement.feedback_action_counts.save}`} /><Metric label="Unsave" value={`${searchEngagement.feedback_action_counts.unsave}`} /><Metric label="Hide" value={`${searchEngagement.feedback_action_counts.hide}`} /><Metric label="Unhide" value={`${searchEngagement.feedback_action_counts.unhide}`} /></div></div>
+      </section>}
+    </>}
   </>
 }
 

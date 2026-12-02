@@ -737,3 +737,43 @@ def test_feedback_events_require_matching_profile_and_impression_item(tmp_path, 
 
     with api.connect() as db:
         assert db.execute("SELECT COUNT(*) FROM feedback_events").fetchone()[0] == 0
+
+
+def test_search_engagement_is_separate_from_recommendation_funnel(tmp_path, monkeypatch):
+    monkeypatch.setattr(api, "DB_PATH", tmp_path / "surface-engagement.sqlite")
+    api.live_article_by_id.clear()
+    feed_story = {
+        "id": "surface-feed-story", "title": "Technology headline", "category": "Technology",
+        "source_name": "Feed News", "provider_name": "GDELT", "url": "https://feed.example/story",
+        "published_at": "2026-12-02T10:00:00Z", "provider_rank": 0,
+    }
+    search_story = {
+        "id": "surface-search-story", "title": "Search result headline", "category": "World",
+        "source_name": "Search News", "provider_name": "GDELT", "url": "https://search.example/story",
+        "published_at": "2026-12-02T10:30:00Z", "provider_rank": 0,
+    }
+    monkeypatch.setattr(api, "fetch_headlines", lambda *_args, **_kwargs: ([feed_story], "live"))
+    monkeypatch.setattr(api, "fetch_search_headlines", lambda *_args, **_kwargs: ([search_story], "live"))
+    api.initialize_db()
+
+    feed = api.feed(profile_id="new", category="all", limit=5)
+    search = api.search(api.SearchRequest(query="search result", profile_id="new"))
+    for served, event_type in ((feed, "save"), (search, "hide")):
+        article_id = served["articles"][0]["id"]
+        fields = {"impression_id": served["impression_id"], "profile_id": "new", "article_id": article_id}
+        api.record_exposure(api.ExposureRequest(event_id=uuid4(), **fields))
+        api.record_event(api.EventRequest(event_id=uuid4(), **fields, event_type="preview_open"))
+        api.record_event(api.EventRequest(event_id=uuid4(), **fields, event_type=event_type))
+
+    metrics = api.engagement_metrics()
+    assert metrics["served_items"] == 1
+    assert metrics["viewport_exposures"] == 1
+    assert metrics["previewed_items"] == 1
+    assert metrics["feedback_action_counts"] == {"save": 1, "unsave": 0, "hide": 0, "unhide": 0}
+    assert sum(row["served"] for row in metrics["position_funnel"]) == 1
+    assert metrics["surfaces"]["for_you"]["served_items"] == 1
+    assert metrics["surfaces"]["search"] == {
+        "served_items": 1, "viewport_exposures": 1, "previewed_items": 1,
+        "publisher_clicked_items": 0, "feedback_action_counts": {"save": 0, "unsave": 0, "hide": 1, "unhide": 0},
+        "exposure_rate": 1.0,
+    }

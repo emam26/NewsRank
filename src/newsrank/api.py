@@ -902,30 +902,76 @@ def source_health():
 
 @app.get("/api/engagement")
 def engagement_metrics():
+    feedback_types = ("save", "unsave", "hide", "unhide")
     with connect() as db:
-        served = db.execute("SELECT COUNT(*) FROM impression_items").fetchone()[0]
-        exposures = db.execute("SELECT COUNT(*) FROM exposures").fetchone()[0]
-        previewed = db.execute("SELECT COUNT(*) FROM impression_items ii WHERE EXISTS(SELECT 1 FROM events ev WHERE ev.impression_id=ii.impression_id AND ev.article_id=ii.article_id AND ev.event_type='preview_open')").fetchone()[0]
-        publisher_clicked = db.execute("SELECT COUNT(*) FROM impression_items ii WHERE EXISTS(SELECT 1 FROM events ev WHERE ev.impression_id=ii.impression_id AND ev.article_id=ii.article_id AND ev.event_type='publisher_click')").fetchone()[0]
-        feedback_action_counts = {"save": 0, "unsave": 0, "hide": 0, "unhide": 0}
-        for row in db.execute("SELECT event_type, COUNT(*) AS action_count FROM feedback_events GROUP BY event_type"):
-            feedback_action_counts[row["event_type"]] = row["action_count"]
+        surface_rows = db.execute(
+            """SELECT i.surface, COUNT(ii.article_id) AS served_items,
+                SUM(CASE WHEN EXISTS(SELECT 1 FROM exposures ex WHERE ex.impression_id=ii.impression_id AND ex.article_id=ii.article_id) THEN 1 ELSE 0 END) AS viewport_exposures,
+                SUM(CASE WHEN EXISTS(SELECT 1 FROM events ev WHERE ev.impression_id=ii.impression_id AND ev.article_id=ii.article_id AND ev.event_type='preview_open') THEN 1 ELSE 0 END) AS previewed_items,
+                SUM(CASE WHEN EXISTS(SELECT 1 FROM events ev WHERE ev.impression_id=ii.impression_id AND ev.article_id=ii.article_id AND ev.event_type='publisher_click') THEN 1 ELSE 0 END) AS publisher_clicked_items
+                FROM impressions i LEFT JOIN impression_items ii ON ii.impression_id=i.id
+                GROUP BY i.surface"""
+        ).fetchall()
+        feedback_rows = db.execute(
+            """SELECT i.surface, f.event_type, COUNT(*) AS action_count
+                FROM feedback_events f JOIN impressions i ON i.id=f.impression_id
+                GROUP BY i.surface, f.event_type"""
+        ).fetchall()
         positions = db.execute(
             """SELECT ii.position, COUNT(*) AS served,
                 SUM(EXISTS(SELECT 1 FROM exposures ex WHERE ex.impression_id=ii.impression_id AND ex.article_id=ii.article_id)) AS exposed,
                 SUM(EXISTS(SELECT 1 FROM events ev WHERE ev.impression_id=ii.impression_id AND ev.article_id=ii.article_id AND ev.event_type='preview_open')) AS previewed,
                 SUM(EXISTS(SELECT 1 FROM events ev WHERE ev.impression_id=ii.impression_id AND ev.article_id=ii.article_id AND ev.event_type='publisher_click')) AS publisher_clicked
-                FROM impression_items ii GROUP BY ii.position ORDER BY ii.position"""
+                FROM impression_items ii JOIN impressions i ON i.id=ii.impression_id
+                WHERE i.surface IN ('for_you', 'headlines')
+                GROUP BY ii.position ORDER BY ii.position"""
         ).fetchall()
+
+    def empty_surface_metrics():
+        return {
+            "served_items": 0, "viewport_exposures": 0, "previewed_items": 0,
+            "publisher_clicked_items": 0,
+            "feedback_action_counts": {event_type: 0 for event_type in feedback_types},
+        }
+
+    surfaces = {name: empty_surface_metrics() for name in ("for_you", "headlines", "search")}
+    for row in surface_rows:
+        surfaces[row["surface"]] = {
+            "served_items": row["served_items"],
+            "viewport_exposures": row["viewport_exposures"],
+            "previewed_items": row["previewed_items"],
+            "publisher_clicked_items": row["publisher_clicked_items"],
+            "feedback_action_counts": {event_type: 0 for event_type in feedback_types},
+        }
+    for row in feedback_rows:
+        surface = surfaces.setdefault(row["surface"], empty_surface_metrics())
+        if row["event_type"] in feedback_types:
+            surface["feedback_action_counts"][row["event_type"]] = row["action_count"]
+    for surface in surfaces.values():
+        surface["exposure_rate"] = (
+            surface["viewport_exposures"] / surface["served_items"]
+            if surface["served_items"] else None
+        )
+
+    recommendation_surfaces = [surfaces.get(name, {}) for name in ("for_you", "headlines")]
+    served = sum(surface.get("served_items", 0) for surface in recommendation_surfaces)
+    exposures = sum(surface.get("viewport_exposures", 0) for surface in recommendation_surfaces)
+    previewed = sum(surface.get("previewed_items", 0) for surface in recommendation_surfaces)
+    publisher_clicked = sum(surface.get("publisher_clicked_items", 0) for surface in recommendation_surfaces)
+    feedback_action_counts = {
+        event_type: sum(surface.get("feedback_action_counts", {}).get(event_type, 0) for surface in recommendation_surfaces)
+        for event_type in feedback_types
+    }
     return {
         "served_items": served,
         "viewport_exposures": exposures,
         "previewed_items": previewed,
         "publisher_clicked_items": publisher_clicked,
         "feedback_action_counts": feedback_action_counts,
+        "surfaces": surfaces,
         "exposure_rate": exposures / served if served else None,
         "position_funnel": [dict(row) for row in positions],
-        "note": "An exposure means at least half of a story card was visible for one second; it does not mean the story was read. Feedback action counts are recorded signals, not current saved/hidden totals, reading events, or ranking inputs.",
+        "note": "These funnel counts include For You and Headlines impressions only; Search activity is reported separately by surface. An exposure means at least half of a story card was visible for one second; it does not mean the story was read. Feedback action counts are recorded signals, not current saved/hidden totals, reading events, or ranking inputs.",
     }
 
 
