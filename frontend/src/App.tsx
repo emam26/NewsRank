@@ -27,6 +27,7 @@ type Feed = {
   history_count: number; fallback: boolean; source_mode: 'live' | 'live_cached' | 'demo' | 'unavailable'
   source_message: string; ranking_mode?: string; ranker_fallback?: boolean
   ranking_fallback_reason?: string | null; feature_contract_version?: string; preferred_topics?: string[]; topic_preference_boost?: number; articles: Story[]
+  has_more?: boolean; next_cursor?: string | null
 }
 type HistoryEntry = { article: Story; event_type: string; happened_at: string; impression_id?: string | null }
 type Results = {
@@ -79,6 +80,10 @@ function storedStory(story: Story, impressionId?: string): Story {
   return { id, category, subcategory, title, source_name, provider_name, url, image_url, published_at, tone, reason, impression_id: impressionId || story.impression_id }
 }
 
+function attachImpression(feed: Feed): Feed {
+  return { ...feed, articles: feed.articles.map((story) => ({ ...story, impression_id: story.impression_id || feed.impression_id })) }
+}
+
 export default function App() {
   const [profiles, setProfiles] = useState<Profile[]>([])
   const [profileId, setProfileId] = useState('technology')
@@ -103,6 +108,8 @@ export default function App() {
   const [metricsStatus, setMetricsStatus] = useState<LoadStatus>('loading')
   const [refreshing, setRefreshing] = useState(false)
   const [refreshingFeed, setRefreshingFeed] = useState(false)
+  const [loadingMore, setLoadingMore] = useState(false)
+  const [loadMoreError, setLoadMoreError] = useState('')
   const [busy, setBusy] = useState(true)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
@@ -113,6 +120,8 @@ export default function App() {
   const [studioMenuOpen, setStudioMenuOpen] = useState(false)
   const dialogRef = useRef<HTMLDialogElement>(null)
   const headingRef = useRef<HTMLHeadingElement>(null)
+  const loadMoreSentinelRef = useRef<HTMLDivElement>(null)
+  const loadingMoreRef = useRef(false)
   const requestCount = useRef(0)
   const feedRef = useRef<Feed | null>(null)
   const previousRoute = useRef('reader-feed')
@@ -128,6 +137,7 @@ export default function App() {
   const loadFeed = useCallback(async (options: { forceRefresh?: boolean; previousIds?: Set<string> } = {}) => {
     const { forceRefresh = false, previousIds = new Set<string>() } = options
     const requestId = ++requestCount.current
+    loadingMoreRef.current = false; setLoadingMore(false); setLoadMoreError('')
     setBusy(!forceRefresh); setRefreshingFeed(forceRefresh); setError('')
     setNotice(forceRefresh ? 'Checking connected news sources for new headlines…' : '')
     const apiTab = tab === 'headlines' || preferencesByProfile[profileId]?.personalized === false ? 'trending' : 'for-you'
@@ -140,9 +150,10 @@ export default function App() {
       if (hiddenIds.length) params.set('hidden_ids', hiddenIds.join(','))
       const response = await fetch(`${API}/api/feed?${params}`, { cache: forceRefresh ? 'no-store' : 'default' })
       if (!response.ok) throw new Error('Could not load the feed.')
-      const nextFeed: Feed = await response.json()
+      const nextFeed = attachImpression(await response.json() as Feed)
       if (requestId === requestCount.current) {
         setFeed(nextFeed)
+        setLoadMoreError('')
         if (forceRefresh) {
           const newCount = nextFeed.articles.filter((article) => !previousIds.has(article.id)).length
           const message = nextFeed.source_mode !== 'live'
@@ -159,6 +170,38 @@ export default function App() {
         else setError('The NewsRank API is not responding. Start the backend and try again.')
       }
     } finally { if (requestId === requestCount.current) { setBusy(false); setRefreshingFeed(false) } }
+  }, [profileId, tab, category, preferencesByProfile, hiddenByProfile])
+
+  const loadMore = useCallback(async () => {
+    const currentFeed = feedRef.current
+    if (!currentFeed?.has_more || !currentFeed.next_cursor || loadingMoreRef.current) return
+    const requestId = ++requestCount.current
+    loadingMoreRef.current = true; setLoadingMore(true); setLoadMoreError('')
+    try {
+      const apiTab = tab === 'headlines' || preferencesByProfile[profileId]?.personalized === false ? 'trending' : 'for-you'
+      const params = new URLSearchParams({ profile_id: profileId, tab: apiTab, category, limit: '20', cursor: currentFeed.next_cursor })
+      const preferredTopics = apiTab === 'for-you' ? (preferencesByProfile[profileId]?.topics || ['technology']) : []
+      if (preferredTopics.length) params.set('preferred_topics', preferredTopics.join(','))
+      const hiddenIds = hiddenByProfile[profileId] || []
+      if (hiddenIds.length) params.set('hidden_ids', hiddenIds.join(','))
+      const response = await fetch(`${API}/api/feed?${params}`, { cache: 'no-store' })
+      if (!response.ok) {
+        if (response.status === 410) throw new Error('This feed expired. Refresh the feed to continue.')
+        throw new Error('Could not load more headlines. Try again.')
+      }
+      const nextPage = attachImpression(await response.json() as Feed)
+      if (requestId === requestCount.current) {
+        const latestFeed = feedRef.current
+        if (!latestFeed) return
+        const existingIds = new Set(latestFeed.articles.map((story) => story.id))
+        const newStories = nextPage.articles.filter((story) => !existingIds.has(story.id))
+        setFeed({ ...latestFeed, articles: [...latestFeed.articles, ...newStories], has_more: nextPage.has_more, next_cursor: nextPage.next_cursor })
+      }
+    } catch (loadError) {
+      if (requestId === requestCount.current) setLoadMoreError(loadError instanceof Error ? loadError.message : 'Could not load more headlines. Try again.')
+    } finally {
+      if (requestId === requestCount.current) { loadingMoreRef.current = false; setLoadingMore(false) }
+    }
   }, [profileId, tab, category, preferencesByProfile, hiddenByProfile])
 
   const loadHistory = useCallback(async () => {
@@ -196,6 +239,13 @@ export default function App() {
   }, [refreshEvidence])
   useEffect(() => { void loadFeed() }, [loadFeed])
   useEffect(() => { void loadHistory() }, [loadHistory])
+  useEffect(() => {
+    const target = loadMoreSentinelRef.current
+    if (!target || busy || refreshingFeed || loadingMore || loadMoreError || error || !feed?.has_more) return
+    const observer = new IntersectionObserver(([entry]) => { if (entry.isIntersecting) void loadMore() }, { rootMargin: '700px 0px' })
+    observer.observe(target)
+    return () => observer.disconnect()
+  }, [feed?.has_more, feed?.next_cursor, busy, refreshingFeed, loadingMore, loadMoreError, error, loadMore])
   useEffect(() => { if (selected && dialogRef.current && !dialogRef.current.open) dialogRef.current.showModal() }, [selected])
   useEffect(() => {
     if (previousRoute.current !== routeKey) headingRef.current?.focus()
@@ -222,7 +272,7 @@ export default function App() {
       keepalive: true,
     }).catch(() => undefined)
   }
-  async function openStory(story: Story, impressionId = feed?.impression_id || '') {
+  async function openStory(story: Story, impressionId = story.impression_id || feed?.impression_id || '') {
     setSelectedImpressionId(impressionId); setSelected(story); setNotice('')
     if (!impressionId) return
     try {
@@ -232,7 +282,7 @@ export default function App() {
       void loadHistory(); void fetch(`${API}/api/profiles`).then((r) => r.json()).then(setProfiles)
     } catch { setNotice('Preview is available, but the history update could not be recorded.') }
   }
-  function toggleSaved(story: Story, impressionId = feed?.impression_id) {
+  function toggleSaved(story: Story, impressionId = story.impression_id || feed?.impression_id) {
     const isSaved = saved.some((item) => item.id === story.id)
     setSavedByProfile((current) => ({ ...current, [profileId]: isSaved ? (current[profileId] || []).filter((item) => item.id !== story.id) : [storedStory(story, impressionId), ...(current[profileId] || [])] }))
     setNotice(isSaved ? 'Removed from this browser’s saved stories.' : 'Saved in this browser for this demo profile.')
@@ -287,14 +337,21 @@ export default function App() {
           {notice && <div className="notice-box reader-notice" role="status">{notice}</div>}
           {error && <StateCard title="Feed unavailable" message={error} action="Try again" onAction={() => void loadFeed({ forceRefresh: true, previousIds: new Set(feed?.articles.map((article) => article.id) || []) })} error />}
           {busy && !error && <StateCard title="Gathering your stories" message="Checking connected news sources and your local profile." loading />}
-          {!busy && !error && !stories.length && <StateCard title="No stories in this view" message={hidden.length ? 'All stories in this response are hidden for this profile.' : 'There are no articles available for this category yet.'} />}
+          {!busy && !error && !stories.length && <StateCard title={feed?.has_more ? loadMoreError ? 'More stories could not load' : 'Looking for more stories' : 'No stories in this view'} message={feed?.has_more ? loadMoreError || 'Checking the next page of current headlines.' : hidden.length ? 'All current stories are hidden for this profile.' : 'There are no articles available for this category yet.'} loading={feed?.has_more && !loadMoreError} />}
           {!busy && !error && stories.length > 0 && <div className="reader-grid">
             <section className="feed-column" aria-label="News feed">
-              <LeadStory story={stories[0]} saved={saved.some((item) => item.id === stories[0].id)} onOpen={() => void openStory(stories[0])} onSave={() => toggleSaved(stories[0])} profileId={profileId} impressionId={feed?.impression_id || ''} onExposure={recordExposure} />
+              <LeadStory story={stories[0]} saved={saved.some((item) => item.id === stories[0].id)} onOpen={() => void openStory(stories[0])} onSave={() => toggleSaved(stories[0])} profileId={profileId} impressionId={stories[0].impression_id || feed?.impression_id || ''} onExposure={recordExposure} />
               <div className="list-title"><h2>More {tab === 'headlines' ? 'headlines' : 'to explore'}</h2><span>{Math.max(0, stories.length - 1)} stories</span></div>
-              <div className="story-list">{stories.slice(1).map((story) => <StoryRow key={story.id} story={story} saved={saved.some((item) => item.id === story.id)} onOpen={() => void openStory(story)} onSave={() => toggleSaved(story)} profileId={profileId} impressionId={feed?.impression_id || ''} onExposure={recordExposure} />)}</div>
+              <div className="story-list">{stories.slice(1).map((story) => <StoryRow key={story.id} story={story} saved={saved.some((item) => item.id === story.id)} onOpen={() => void openStory(story)} onSave={() => toggleSaved(story)} profileId={profileId} impressionId={story.impression_id || feed?.impression_id || ''} onExposure={recordExposure} />)}</div>
               <div className="feed-footer"><Sparkles size={19} /><div><strong>Your feed adapts to your interactions.</strong><span>Viewport exposure, preview openings, and publisher clicks are separate signals. None means the article was read.</span></div><span>{profile?.history_count || 0} INTERACTIONS <ArrowDownRight size={14} /></span></div>
             </section>
+          </div>}
+          {!busy && !error && <div ref={loadMoreSentinelRef} className="feed-pagination" role="status" aria-live="polite">
+            {loadingMore ? <span><LoaderCircle size={15} className="spin" /> Gathering more headlines…</span>
+              : loadMoreError ? <><span>{loadMoreError}</span><button className="button secondary" onClick={() => loadMoreError.startsWith('This feed expired') ? void loadFeed({ forceRefresh: true }) : void loadMore()}>{loadMoreError.startsWith('This feed expired') ? 'Refresh feed' : 'Try again'}</button></>
+              : feed?.has_more ? <button className="button secondary" onClick={() => void loadMore()}>Load more stories</button>
+              : stories.length > 0 ? <span>{feed?.source_mode === 'live' || feed?.source_mode === 'live_cached' ? 'You’re caught up with the current headlines from these sources.' : 'You’re caught up with the stories in this demo feed.'}</span>
+              : null}
           </div>}
         </> : <LibraryPage
           headingRef={headingRef} libraryTab={libraryTab} setLibraryTab={setLibraryTab} saved={saved} history={history}
@@ -354,7 +411,7 @@ function CategoryNav({ category, setCategory }: { category: Category; setCategor
 function SourceBar({ feed, count, personalized }: { feed: Feed | null; count: number; personalized: boolean }) {
   const source = feed?.source_mode || 'unavailable'
   const ordering = feed?.ranking_mode === 'provider_order' ? 'Provider ordering' : feed?.ranking_mode === 'topic_preference' ? 'Topic preference ordering' : feed?.preferred_topics?.length ? 'Profile + topic preferences' : personalized ? 'Local profile ordering' : 'Provider ordering'
-  return <div className="source-bar"><span className={`source-badge badge-${source}`}><i />{sourceName(source)}</span><span className="source-detail">{feed?.source_mode === 'demo' || feed?.source_mode === 'unavailable' ? 'Original sample catalog' : ordering}</span><span className="story-count">{count} available stories</span></div>
+  return <div className="source-bar"><span className={`source-badge badge-${source}`}><i />{sourceName(source)}</span><span className="source-detail">{feed?.source_mode === 'demo' || feed?.source_mode === 'unavailable' ? 'Original sample catalog' : ordering}</span><span className="story-count">{count} stories loaded</span></div>
 }
 
 function StoryImage({ story, className = '' }: { story: Story; className?: string }) {

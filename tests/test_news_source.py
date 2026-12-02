@@ -45,6 +45,28 @@ def test_fetch_headlines_normalizes_attribution_and_caches(monkeypatch):
     news_source.clear_cache()
 
 
+def test_gnews_scroll_pages_are_bounded_and_cached(monkeypatch):
+    news_source.clear_cache()
+    monkeypatch.setattr(news_source, "API_KEY", "local-test-key")
+    calls = []
+
+    def fetch(category, page=1):
+        calls.append((category, page))
+        return [{"id": f"story-{index}", "title": f"Story {index}"} for index in range(10)]
+
+    monkeypatch.setattr(news_source, "_request_headlines", fetch)
+    articles, has_more = news_source.fetch_gnews_page("world", 2)
+    cached, cached_has_more = news_source.fetch_gnews_page("world", 2)
+
+    assert len(articles) == 10
+    assert has_more is cached_has_more is True
+    assert cached == articles
+    assert calls == [("world", 2)]
+    assert news_source.can_fetch_gnews_page(5) is True
+    assert news_source.can_fetch_gnews_page(6) is False
+    news_source.clear_cache()
+
+
 def test_news_source_without_key_and_live_headlines_reports_unavailable(monkeypatch):
     monkeypatch.setattr(news_source, "API_KEY", "")
     monkeypatch.setattr(news_source, "FREENEWSAPI_KEY", "")

@@ -25,10 +25,12 @@ const smokeFeed = {
   ],
 }
 
-async function stubApi(page: Page) {
+async function stubApi(page: Page, withMore = false) {
   let exposureCount = 0
   const feedRequests: URL[] = []
   const exposureImpressions: string[] = []
+  const cursorImpressions: string[] = []
+  const eventImpressions: string[] = []
   await page.route('http://127.0.0.1:8001/api/**', async (route) => {
     const { pathname } = new URL(route.request().url())
     const requestUrl = new URL(route.request().url())
@@ -38,7 +40,13 @@ async function stubApi(page: Page) {
       case '/api/feed':
         feedRequests.push(requestUrl)
         const impressionId = `playwright-impression-${feedRequests.length}`
-        body = { ...smokeFeed, impression_id: impressionId, articles: smokeFeed.articles.map((article) => ({ ...article, impression_id: impressionId })) }
+        if (requestUrl.searchParams.has('cursor') && withMore) {
+          cursorImpressions.push(impressionId)
+          const article = { ...smokeFeed.articles[0], id: 'playwright-story-2', title: 'Second paged story' }
+          body = { ...smokeFeed, impression_id: impressionId, articles: [{ ...article, impression_id: impressionId }], has_more: false, next_cursor: null }
+        } else {
+          body = { ...smokeFeed, impression_id: impressionId, articles: smokeFeed.articles.map((article) => ({ ...article, impression_id: impressionId })), has_more: withMore, next_cursor: withMore ? 'snapshot:20' : null }
+        }
         break
       case '/api/profiles':
         body = [{ id: 'technology', name: 'Technology reader', description: 'Demo profile', history_count: 0 }]
@@ -89,6 +97,10 @@ async function stubApi(page: Page) {
         if (route.request().method() === 'POST') exposureImpressions.push(route.request().postDataJSON().impression_id)
         body = { ok: true, duplicate: exposureCount > 1 }
         break
+      case '/api/events':
+        if (route.request().method() === 'POST') eventImpressions.push(route.request().postDataJSON().impression_id)
+        body = { ok: true, duplicate: false }
+        break
       default:
         body = {}
     }
@@ -100,7 +112,7 @@ async function stubApi(page: Page) {
       body: JSON.stringify(body),
     })
   })
-  return { exposureCount: () => exposureCount, feedRequests, exposureImpressions }
+  return { exposureCount: () => exposureCount, feedRequests, exposureImpressions, cursorImpressions, eventImpressions }
 }
 
 test('loads the Reader, opens Model Studio, and returns to the Reader', async ({ page }) => {
@@ -130,6 +142,30 @@ test('records one viewport exposure after a story card remains visible', async (
   await page.getByRole('button', { name: 'Refresh feed' }).click()
   await expect.poll(tracking.exposureCount, { timeout: 5_000 }).toBe(2)
   expect(new Set(tracking.exposureImpressions).size).toBe(2)
+})
+
+test('loads another page while scrolling and records it against its own impression', async ({ page }) => {
+  const tracking = await stubApi(page, true)
+  await page.goto('/')
+  await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight))
+
+  await expect(page.getByRole('button', { name: 'Read preview: Second paged story' })).toBeVisible()
+  expect(tracking.feedRequests.some((url) => url.searchParams.has('cursor'))).toBe(true)
+  expect(tracking.cursorImpressions).toHaveLength(1)
+
+  await page.getByRole('button', { name: 'Read preview: Second paged story' }).click()
+  await expect(page.getByRole('heading', { name: 'Second paged story' })).toBeVisible()
+  await expect.poll(() => tracking.eventImpressions.length).toBe(1)
+  expect(tracking.eventImpressions[0]).toBe(tracking.cursorImpressions[0])
+})
+
+test('continues scrolling when every story in the first page is hidden', async ({ page }) => {
+  const tracking = await stubApi(page, true)
+  await page.addInitScript(() => localStorage.setItem('newsrank.hidden.v1', JSON.stringify({ technology: ['playwright-story-1'] })))
+  await page.goto('/')
+
+  await expect(page.getByRole('heading', { name: 'Second paged story' })).toBeVisible()
+  expect(tracking.feedRequests.some((url) => url.searchParams.has('cursor'))).toBe(true)
 })
 
 test('shows scores from the feed and actual evaluation response fields', async ({ page }) => {

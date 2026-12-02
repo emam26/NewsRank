@@ -18,7 +18,7 @@ from pydantic import BaseModel
 
 from .features import FEATURE_CONTRACT_VERSION
 from .recommender import TOPIC_PREFERENCE_BOOST, get_ranker_status, load_catalog, rank_articles
-from .news_source import fetch_headlines, get_source_status
+from .news_source import can_fetch_gnews_page, fetch_gnews_page, fetch_headlines, get_source_status
 
 ROOT = Path(__file__).resolve().parents[2]
 DB_PATH = Path(os.getenv("NEWSRANK_DB_PATH", ROOT / "data" / "newsrank.db"))
@@ -33,6 +33,10 @@ ARTICLE_CACHE_SECONDS = 2 * 60 * 60
 MAX_CACHED_ARTICLES = 30
 latencies = deque(maxlen=2000)
 metrics_lock = Lock()
+FEED_SNAPSHOT_TTL_SECONDS = 30 * 60
+MAX_FEED_SNAPSHOTS = 100
+feed_snapshots: dict[str, tuple[float, dict]] = {}
+feed_snapshot_lock = Lock()
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
@@ -77,6 +81,52 @@ def _live_article(article_id: str) -> dict | None:
             del live_article_by_id[article_id]
             return None
         return article
+
+
+def _store_feed_snapshot(articles: list[dict], metadata: dict, context: dict) -> str:
+    now = time.monotonic()
+    with feed_snapshot_lock:
+        for snapshot_id, (created_at, _) in list(feed_snapshots.items()):
+            if now - created_at >= FEED_SNAPSHOT_TTL_SECONDS:
+                del feed_snapshots[snapshot_id]
+        while len(feed_snapshots) >= MAX_FEED_SNAPSHOTS:
+            oldest = min(feed_snapshots, key=lambda key: feed_snapshots[key][0])
+            del feed_snapshots[oldest]
+        snapshot_id = uuid4().hex
+        feed_snapshots[snapshot_id] = (now, {"articles": articles, "metadata": metadata, **context, "page_lock": Lock()})
+    return snapshot_id
+
+
+def _get_feed_snapshot(snapshot_id: str, profile_id: str) -> dict:
+    now = time.monotonic()
+    with feed_snapshot_lock:
+        item = feed_snapshots.get(snapshot_id)
+        if not item or now - item[0] >= FEED_SNAPSHOT_TTL_SECONDS:
+            feed_snapshots.pop(snapshot_id, None)
+            raise HTTPException(status_code=410, detail="This feed expired. Refresh to start a new feed.")
+        snapshot = item[1]
+        if snapshot["metadata"]["profile_id"] != profile_id:
+            raise HTTPException(status_code=404, detail="Feed not found for this profile")
+        return snapshot
+
+
+def _feed_snapshot_page(snapshot_id: str, snapshot: dict, offset: int, limit: int,
+                        excluded_ids: set[str], provider_page: int = 0) -> tuple[list[dict], str | None, bool]:
+    articles = snapshot["articles"]
+    if offset > len(articles):
+        raise HTTPException(status_code=400, detail="Invalid feed cursor")
+    page = []
+    next_offset = offset
+    for article in articles[offset:]:
+        next_offset += 1
+        if article["id"] in excluded_ids:
+            continue
+        page.append(dict(article))
+        if len(page) == limit:
+            break
+    has_more = any(article["id"] not in excluded_ids for article in articles[next_offset:]) or provider_page > 0
+    next_cursor = f"{snapshot_id}:{next_offset}:{provider_page}" if has_more else None
+    return page, next_cursor, has_more
 
 
 def _stored_article(article: dict) -> dict:
@@ -192,6 +242,7 @@ def feed(
     refresh: bool = False,
     preferred_topics: str = "",
     hidden_ids: str = "",
+    cursor: str = "",
 ):
     with connect() as db:
         profile = db.execute("SELECT id FROM profiles WHERE id=?", (profile_id,)).fetchone()
@@ -201,100 +252,184 @@ def feed(
         event_rows = db.execute("SELECT article_id, article_data, created_at AS happened_at FROM events WHERE profile_id=? AND event_type IN ('preview_open', 'publisher_click') ORDER BY created_at DESC LIMIT 100", (profile_id,)).fetchall()
         rows = sorted([*legacy_rows, *event_rows], key=lambda row: row["happened_at"], reverse=True)[:100]
 
-    if category == "personalized":
-        news_category = "general" if tab == "trending" or profile_id == "new" else profile_id
-    else:
-        news_category = "general" if category == "all" else category
-    candidates, state = fetch_headlines(news_category, force_refresh=refresh)
-    if candidates:
-        source_mode = "live_cached" if state == "stale" else "live"
-        providers = list(dict.fromkeys(item.get("provider_name", "News provider") for item in candidates))
-        provider_label = ", ".join(providers)
-        category_label = "headlines across topics" if category == "all" else f"{news_category} headlines"
-        if tab == "trending" and providers == ["GNews"]:
-            source_message = "GNews headlines use Google News rankings; this view is not ranked by NewsRank reader clicks."
-        elif tab == "trending" and "GNews" in providers:
-            source_message = f"Live headlines from {provider_label}. GNews headlines follow Google News ordering; this is not NewsRank reader-click popularity."
-        elif tab == "trending":
-            source_message = f"Live headlines from {provider_label}. This view is not ranked by NewsRank reader clicks."
-        else:
-            source_message = f"Live {category_label} from {provider_label}. Preview openings and publisher clicks update this local profile's ranking."
-        if source_mode == "live_cached":
-            source_message = f"Live sources are temporarily unavailable; showing the last cached headlines from {provider_label}."
-    else:
-        candidates = ARTICLES if news_category == "general" else [
-            article for article in ARTICLES if article.get("category", "").lower() == news_category
-        ]
-        source_mode = "demo" if state == "demo" else "unavailable"
-        if state == "unavailable":
-            source_message = "Live news sources are unavailable; showing the original sample stories."
-        else:
-            source_message = "Showing original sample stories. GDELT is enabled by default; add news provider keys or RSS feed URLs to your local .env for more sources."
-
-    allowed_topics = {"world", "business", "technology", "science", "health", "sports", "entertainment"}
-    selected_topics = {topic.strip().lower() for topic in preferred_topics.split(",") if topic.strip().lower() in allowed_topics}
     excluded_ids = {article_id.strip() for article_id in hidden_ids.split(",")[:100] if article_id.strip()}
-    candidate_count = len(candidates)
-    candidates = [item for item in candidates if item.get("id") not in excluded_ids]
-    excluded_story_count = candidate_count - len(candidates)
-
-    history_articles = []
-    for row in rows:
-        live_item = _live_article(row["article_id"])
-        if live_item:
-            history_articles.append(live_item)
-            continue
-        if row["article_data"]:
-            try:
-                item = json.loads(row["article_data"])
-                if isinstance(item, dict) and item.get("id"):
-                    history_articles.append(item)
-                    continue
-            except json.JSONDecodeError:
-                pass
-        item = article_by_id.get(row["article_id"])
-        if item:
-            history_articles.append(item)
-    history = [item["id"] for item in history_articles]
-
-    is_live = source_mode in {"live", "live_cached"}
-    if is_live:
-        _remember_live_articles(candidates)
-    should_use_ranker = not is_live and bool(history) and tab != "trending"
-    stories = rank_articles(
-        candidates,
-        history,
-        limit,
-        trending=tab == "trending",
-        history_articles=history_articles,
-        preserve_source_order=is_live and (tab == "trending" or not history),
-        use_ranker=not is_live,
-        preferred_categories=selected_topics,
-    )
-    model_status = get_ranker_status() if should_use_ranker else None
-    if is_live and selected_topics and not history:
-        ranking_mode = "topic_preference"
-    elif is_live and not selected_topics and (tab == "trending" or not history):
-        ranking_mode = "provider_order"
-    elif is_live:
-        ranking_mode = "content_heuristic"
-    elif should_use_ranker and model_status["status"] == "loaded":
-        ranking_mode = "lightgbm_demo"
-    elif history and tab != "trending":
-        ranking_mode = "content_heuristic"
+    if cursor:
+        try:
+            snapshot_id, raw_offset, raw_provider_page = cursor.split(":")
+            if len(snapshot_id) != 32 or any(char not in "0123456789abcdef" for char in snapshot_id):
+                raise ValueError
+            offset = int(raw_offset)
+            provider_page = int(raw_provider_page)
+            if offset < 0 or provider_page < 0 or provider_page > 5:
+                raise ValueError
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail="Invalid feed cursor") from error
+        snapshot = _get_feed_snapshot(snapshot_id, profile_id)
+        metadata = snapshot["metadata"]
+        if (metadata["tab"], metadata["category"]) != (tab, category):
+            raise HTTPException(status_code=400, detail="Feed filters changed; refresh to start a new feed.")
+        selected_topics = metadata["preferred_topics"]
+        with snapshot["page_lock"]:
+            if provider_page and offset >= len(snapshot["articles"]):
+                if provider_page != snapshot["next_gnews_page"]:
+                    raise HTTPException(status_code=400, detail="Invalid feed cursor")
+                try:
+                    more_articles, provider_has_more = fetch_gnews_page(snapshot["news_category"], provider_page)
+                except Exception as error:
+                    raise HTTPException(status_code=502, detail="The news provider could not load another page. Try again.") from error
+                known_ids = {article["id"] for article in snapshot["articles"]}
+                new_articles = [article for article in more_articles if article["id"] not in known_ids]
+                if new_articles:
+                    if snapshot["is_live"]:
+                        _remember_live_articles(new_articles)
+                    context = snapshot["ranking_context"]
+                    snapshot["articles"].extend(rank_articles(
+                        new_articles,
+                        context["history"],
+                        len(new_articles),
+                        trending=context["trending"],
+                        history_articles=context["history_articles"],
+                        preserve_source_order=context["preserve_source_order"],
+                        use_ranker=context["use_ranker"],
+                        preferred_categories=context["preferred_categories"],
+                    ))
+                next_provider_page = provider_page + 1
+                snapshot["next_gnews_page"] = next_provider_page if provider_has_more and can_fetch_gnews_page(next_provider_page) else 0
+            stories, next_cursor, has_more = _feed_snapshot_page(
+                snapshot_id, snapshot, offset, limit, excluded_ids, snapshot["next_gnews_page"]
+            )
     else:
-        ranking_mode = "sample_popularity"
-    ranker_fallback = bool(should_use_ranker and model_status["status"] != "loaded")
-    fallback_reason = None
-    if is_live and tab != "trending" and history:
-        fallback_reason = "live_domain_qualification_required"
-    elif ranker_fallback:
-        fallback_reason = model_status["reason"]
+        if category == "personalized":
+            news_category = "general" if tab == "trending" or profile_id == "new" else profile_id
+        else:
+            news_category = "general" if category == "all" else category
+        candidates, state = fetch_headlines(news_category, force_refresh=refresh)
+        if candidates:
+            source_mode = "live_cached" if state == "stale" else "live"
+            providers = list(dict.fromkeys(item.get("provider_name", "News provider") for item in candidates))
+            provider_label = ", ".join(providers)
+            category_label = "headlines across topics" if category == "all" else f"{news_category} headlines"
+            if tab == "trending" and providers == ["GNews"]:
+                source_message = "GNews headlines use Google News rankings; this view is not ranked by NewsRank reader clicks."
+            elif tab == "trending" and "GNews" in providers:
+                source_message = f"Live headlines from {provider_label}. GNews headlines follow Google News ordering; this is not NewsRank reader-click popularity."
+            elif tab == "trending":
+                source_message = f"Live headlines from {provider_label}. This view is not ranked by NewsRank reader clicks."
+            else:
+                source_message = f"Live {category_label} from {provider_label}. Preview openings and publisher clicks update this local profile's ranking."
+            if source_mode == "live_cached":
+                source_message = f"Live sources are temporarily unavailable; showing the last cached headlines from {provider_label}."
+        else:
+            candidates = ARTICLES if news_category == "general" else [
+                article for article in ARTICLES if article.get("category", "").lower() == news_category
+            ]
+            source_mode = "demo" if state == "demo" else "unavailable"
+            if state == "unavailable":
+                source_message = "Live news sources are unavailable; showing the original sample stories."
+            else:
+                source_message = "Showing original sample stories. GDELT is enabled by default; add news provider keys or RSS feed URLs to your local .env for more sources."
+
+        allowed_topics = {"world", "business", "technology", "science", "health", "sports", "entertainment"}
+        selected_topics = {topic.strip().lower() for topic in preferred_topics.split(",") if topic.strip().lower() in allowed_topics}
+        gnews_first_page_count = sum(item.get("provider_name") == "GNews" for item in candidates)
+        candidate_count = len(candidates)
+        candidates = [item for item in candidates if item.get("id") not in excluded_ids]
+        excluded_story_count = candidate_count - len(candidates)
+
+        history_articles = []
+        for row in rows:
+            live_item = _live_article(row["article_id"])
+            if live_item:
+                history_articles.append(live_item)
+                continue
+            if row["article_data"]:
+                try:
+                    item = json.loads(row["article_data"])
+                    if isinstance(item, dict) and item.get("id"):
+                        history_articles.append(item)
+                        continue
+                except json.JSONDecodeError:
+                    pass
+            item = article_by_id.get(row["article_id"])
+            if item:
+                history_articles.append(item)
+        history = [item["id"] for item in history_articles]
+
+        is_live = source_mode in {"live", "live_cached"}
+        if is_live:
+            _remember_live_articles(candidates)
+        should_use_ranker = not is_live and bool(history) and tab != "trending"
+        ranked_stories = rank_articles(
+            candidates,
+            history,
+            len(candidates),
+            trending=tab == "trending",
+            history_articles=history_articles,
+            preserve_source_order=is_live and (tab == "trending" or not history),
+            use_ranker=not is_live,
+            preferred_categories=selected_topics,
+        )
+        model_status = get_ranker_status() if should_use_ranker else None
+        if is_live and selected_topics and not history:
+            ranking_mode = "topic_preference"
+        elif is_live and not selected_topics and (tab == "trending" or not history):
+            ranking_mode = "provider_order"
+        elif is_live:
+            ranking_mode = "content_heuristic"
+        elif should_use_ranker and model_status["status"] == "loaded":
+            ranking_mode = "lightgbm_demo"
+        elif history and tab != "trending":
+            ranking_mode = "content_heuristic"
+        else:
+            ranking_mode = "sample_popularity"
+        ranker_fallback = bool(should_use_ranker and model_status["status"] != "loaded")
+        fallback_reason = None
+        if is_live and tab != "trending" and history:
+            fallback_reason = "live_domain_qualification_required"
+        elif ranker_fallback:
+            fallback_reason = model_status["reason"]
+
+        history_count = len(rows)
+        fallback = not history or tab == "trending"
+        metadata = {
+            "profile_id": profile_id,
+            "tab": tab,
+            "category": category,
+            "history_count": history_count,
+            "fallback": fallback,
+            "source_mode": source_mode,
+            "source_message": source_message,
+            "ranking_mode": ranking_mode,
+            "ranker_fallback": ranker_fallback,
+            "ranking_fallback_reason": fallback_reason,
+            "feature_contract_version": FEATURE_CONTRACT_VERSION,
+            "preferred_topics": sorted(selected_topics),
+            "topic_preference_boost": TOPIC_PREFERENCE_BOOST if selected_topics else 0.0,
+            "excluded_story_count": excluded_story_count,
+        }
+        next_gnews_page = 2 if gnews_first_page_count >= 10 and can_fetch_gnews_page(2) else 0
+        snapshot_id = _store_feed_snapshot(ranked_stories, metadata, {
+            "news_category": news_category,
+            "next_gnews_page": next_gnews_page,
+            "is_live": is_live,
+            "ranking_context": {
+                "history": history,
+                "history_articles": history_articles,
+                "trending": tab == "trending",
+                "preserve_source_order": is_live and (tab == "trending" or not history),
+                "use_ranker": not is_live,
+                "preferred_categories": selected_topics,
+            },
+        })
+        snapshot = feed_snapshots[snapshot_id][1]
+        stories, next_cursor, has_more = _feed_snapshot_page(snapshot_id, snapshot, 0, limit, excluded_ids, next_gnews_page)
+
+    metadata = snapshot["metadata"]
     impression_id = str(uuid4())
     created_at = datetime.now(timezone.utc).isoformat()
     with connect() as db:
         db.execute("INSERT INTO impressions(id, profile_id, created_at, source_mode, ranking_mode) VALUES (?, ?, ?, ?, ?)",
-                   (impression_id, profile_id, created_at, source_mode, ranking_mode))
+                   (impression_id, profile_id, created_at, metadata["source_mode"], metadata["ranking_mode"]))
         db.executemany(
             "INSERT INTO impression_items(impression_id, article_id, position, article_data, publisher_link_available) VALUES (?, ?, ?, ?, ?)",
             [(impression_id, item["id"], position,
@@ -305,21 +440,10 @@ def feed(
     return {
         "impression_id": impression_id,
         "served_at": created_at,
-        "profile_id": profile_id,
-        "tab": tab,
-        "category": category,
-        "history_count": len(rows),
-        "fallback": not history or tab == "trending",
-        "source_mode": source_mode,
-        "source_message": source_message,
-        "ranking_mode": ranking_mode,
-        "ranker_fallback": ranker_fallback,
-        "ranking_fallback_reason": fallback_reason,
-        "feature_contract_version": FEATURE_CONTRACT_VERSION,
-        "preferred_topics": sorted(selected_topics),
-        "topic_preference_boost": TOPIC_PREFERENCE_BOOST if selected_topics else 0.0,
-        "excluded_story_count": excluded_story_count,
+        **metadata,
         "articles": stories,
+        "has_more": has_more,
+        "next_cursor": next_cursor,
     }
 
 

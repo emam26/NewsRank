@@ -32,7 +32,11 @@ _free_request_lock = Lock()
 _status_lock = Lock()
 _provider_history: deque[dict] = deque(maxlen=500)
 _free_last_request = 0.0
+_gnews_last_request = 0.0
+_gnews_request_lock = Lock()
+_gnews_page_cache: dict[tuple[str, int], tuple[float, list[dict], bool]] = {}
 FREENEWS_DETAIL_LIMIT = 3
+GNEWS_MAX_FEED_PAGE = 5
 RSS_FEEDS = {
     category: tuple(dict.fromkeys(
         value.strip() for value in os.getenv(f"NEWS_RSS_{category.upper()}", "").split(",") if value.strip()
@@ -56,6 +60,10 @@ _TONES = {"general": "amber", "world": "amber", "business": "gold", "technology"
 def fetch_headlines(category: str, *, force_refresh: bool = False) -> tuple[list[dict], str]:
     """Return normalized headlines and a source state without exposing API errors."""
     category = category if category in _CATEGORIES else "general"
+    if force_refresh:
+        with _cache_lock:
+            for key in [key for key in _gnews_page_cache if key[0] == category]:
+                del _gnews_page_cache[key]
     now = time.monotonic()
     with _cache_lock:
         cached = _cache.get(category)
@@ -77,6 +85,47 @@ def fetch_headlines(category: str, *, force_refresh: bool = False) -> tuple[list
         if cached and time.monotonic() - cached[0] < STALE_SECONDS:
             return [dict(article) for article in cached[1]], "stale"
         return [], "unavailable"
+
+
+def can_fetch_gnews_page(page: int) -> bool:
+    return bool(API_KEY) and 2 <= page <= GNEWS_MAX_FEED_PAGE
+
+
+def fetch_gnews_page(category: str, page: int) -> tuple[list[dict], bool]:
+    """Fetch one cached GNews page for scroll continuation, respecting its free-plan rate."""
+    category = category if category in _CATEGORIES else "general"
+    if not can_fetch_gnews_page(page):
+        return [], False
+    key = (category, page)
+    now = time.monotonic()
+    with _cache_lock:
+        cached = _gnews_page_cache.get(key)
+        if cached and now - cached[0] < CACHE_SECONDS:
+            return [dict(article) for article in cached[1]], cached[2]
+
+    started = time.perf_counter()
+    try:
+        articles = _request_headlines(category, page=page)
+    except NewsSourceError:
+        with _status_lock:
+            _provider_history.appendleft({
+                "provider": "GNews", "category": category, "checked_at": datetime.now(timezone.utc).isoformat(),
+                "latency_ms": round((time.perf_counter() - started) * 1000, 2), "status": "error",
+                "error_type": "NewsSourceError", "article_count": 0, "newest_story_at": None,
+            })
+        raise
+    has_more = len(articles) >= 10 and page < GNEWS_MAX_FEED_PAGE
+    newest_story_at = max((str(item.get("published_at") or "") for item in articles), default=None) or None
+    with _status_lock:
+        _provider_history.appendleft({
+            "provider": "GNews", "category": category, "checked_at": datetime.now(timezone.utc).isoformat(),
+            "latency_ms": round((time.perf_counter() - started) * 1000, 2),
+            "status": "ok" if articles else "empty", "error_type": None,
+            "article_count": len(articles), "newest_story_at": newest_story_at,
+        })
+    with _cache_lock:
+        _gnews_page_cache[key] = (time.monotonic(), articles, has_more)
+    return [dict(article) for article in articles], has_more
 
 
 def _request_sources(category: str) -> list[dict]:
@@ -346,17 +395,24 @@ class NewsSourceError(Exception):
     pass
 
 
-def _request_headlines(category: str) -> list[dict]:
-    query = urlencode({"category": category, "lang": "en", "max": 10, "apikey": API_KEY})
+def _request_headlines(category: str, page: int = 1) -> list[dict]:
+    query = urlencode({"category": category, "lang": "en", "max": 10, "page": page, "apikey": API_KEY})
     request = Request(
         f"https://gnews.io/api/v4/top-headlines?{query}",
         headers={"Accept": "application/json", "User-Agent": "NewsRank/0.1"},
     )
-    try:
-        with urlopen(request, timeout=REQUEST_TIMEOUT_SECONDS) as response:
-            payload = json.loads(response.read())
-    except (URLError, TimeoutError, json.JSONDecodeError) as error:
-        raise NewsSourceError("The news provider request failed") from error
+    global _gnews_last_request
+    with _gnews_request_lock:
+        delay = 1.05 - (time.monotonic() - _gnews_last_request)
+        if delay > 0:
+            time.sleep(delay)
+        try:
+            with urlopen(request, timeout=REQUEST_TIMEOUT_SECONDS) as response:
+                payload = json.loads(response.read())
+        except (URLError, TimeoutError, json.JSONDecodeError) as error:
+            raise NewsSourceError("The news provider request failed") from error
+        finally:
+            _gnews_last_request = time.monotonic()
 
     if not isinstance(payload, dict) or not isinstance(payload.get("articles"), list):
         raise NewsSourceError("The news provider returned an invalid response")
@@ -485,4 +541,5 @@ def clear_cache() -> None:
     """Clear the in-process cache; used by isolated tests."""
     with _cache_lock:
         _cache.clear()
+        _gnews_page_cache.clear()
         _retry_after.clear()

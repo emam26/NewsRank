@@ -81,6 +81,68 @@ def test_feed_refresh_is_forwarded_to_provider_cache_bypass(tmp_path, monkeypatc
     assert calls == [("sports", True)]
 
 
+def test_feed_cursor_paginates_one_ranked_snapshot_without_refetching(tmp_path, monkeypatch):
+    monkeypatch.setattr(api, "DB_PATH", tmp_path / "pages.sqlite")
+    stories = [
+        {"id": f"paged-{index}", "title": f"Headline {index}", "category": "World",
+         "url": f"https://publisher.example/{index}", "source_name": "Publisher", "provider_rank": index}
+        for index in range(3)
+    ]
+    source_calls = []
+    monkeypatch.setattr(api, "fetch_headlines", lambda _category, force_refresh=False: source_calls.append(True) or (stories, "live"))
+    api.initialize_db()
+
+    first = api.feed(profile_id="new", category="all", limit=2)
+    assert [story["id"] for story in first["articles"]] == ["paged-0", "paged-1"]
+    assert first["has_more"] is True
+    assert first["next_cursor"]
+    api.record_event(api.EventRequest(event_id=uuid4(), impression_id=first["impression_id"], profile_id="new",
+                                      article_id="paged-0", event_type="preview_open"))
+
+    second = api.feed(profile_id="new", category="all", limit=2, cursor=first["next_cursor"])
+    assert [story["id"] for story in second["articles"]] == ["paged-2"]
+    assert second["has_more"] is False
+    assert second["next_cursor"] is None
+    assert second["impression_id"] != first["impression_id"]
+    assert source_calls == [True]
+    assert api.record_event(api.EventRequest(event_id=uuid4(), impression_id=second["impression_id"], profile_id="new",
+                                             article_id="paged-2", event_type="preview_open"))["ok"] is True
+
+
+def test_feed_cursor_fetches_gnews_page_only_after_snapshot_is_exhausted(tmp_path, monkeypatch):
+    monkeypatch.setattr(api, "DB_PATH", tmp_path / "gnews-pages.sqlite")
+    first_page = [
+        {"id": f"gnews-{index}", "title": f"First page {index}", "category": "World",
+         "url": f"https://publisher.example/first-{index}", "source_name": "Publisher",
+         "provider_name": "GNews", "provider_rank": index}
+        for index in range(10)
+    ]
+    next_page = [
+        {"id": f"gnews-next-{index}", "title": f"Second page {index}", "category": "World",
+         "url": f"https://publisher.example/next-{index}", "source_name": "Publisher",
+         "provider_name": "GNews", "provider_rank": index}
+        for index in range(10)
+    ]
+    fetch_calls = []
+    page_calls = []
+    monkeypatch.setattr(api, "fetch_headlines", lambda _category, force_refresh=False: fetch_calls.append(True) or (first_page, "live"))
+    monkeypatch.setattr(api, "can_fetch_gnews_page", lambda page: 2 <= page <= 5)
+    monkeypatch.setattr(api, "fetch_gnews_page", lambda category, page: page_calls.append((category, page)) or (next_page, False))
+    api.initialize_db()
+
+    hidden_ids = ",".join(story["id"] for story in first_page)
+    first = api.feed(profile_id="new", category="all", limit=10, hidden_ids=hidden_ids)
+    assert first["articles"] == []
+    assert first["has_more"] is True
+    assert page_calls == []
+
+    second = api.feed(profile_id="new", category="all", limit=10, cursor=first["next_cursor"], hidden_ids=hidden_ids)
+    assert [story["id"] for story in second["articles"]] == [story["id"] for story in next_page]
+    assert second["has_more"] is False
+    assert fetch_calls == [True]
+    assert page_calls == [("general", 2)]
+
+
 def test_impression_events_are_idempotent_and_distinguish_preview_from_publisher_click(tmp_path, monkeypatch):
     monkeypatch.setattr(api, "DB_PATH", tmp_path / "events.sqlite")
     story = {"id": "live-event-story", "title": "A permitted publisher headline", "category": "Technology",
