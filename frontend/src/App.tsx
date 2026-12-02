@@ -3,14 +3,15 @@ import {
   Activity, ArrowDownRight, ArrowRight, BarChart3, BookOpen,
   Bookmark, ChevronRight, Clock3, Cpu, Database,
   ExternalLink, Eye, FlaskConical, Home, Info, Layers, LoaderCircle, Menu,
-  RefreshCw, ShieldCheck, SlidersHorizontal, Sparkles, X,
+  RefreshCw, Search, ShieldCheck, SlidersHorizontal, Sparkles, X,
 } from 'lucide-react'
+import { combineReaderData, parseReaderDataExport, serializeReaderData, type LocalReaderData } from './localReaderData'
 
 const API = import.meta.env.VITE_API_URL || 'http://127.0.0.1:8001'
 const categories = ['all', 'world', 'business', 'technology', 'science', 'health', 'sports', 'entertainment'] as const
 type Category = (typeof categories)[number]
 type ReaderTab = 'for-you' | 'headlines'
-type ReaderPage = 'feed' | 'library' | 'preferences'
+type ReaderPage = 'feed' | 'search' | 'library' | 'preferences'
 type StudioPage = 'overview' | 'ranking' | 'evaluations' | 'sources' | 'serving'
 type Workspace = 'reader' | 'studio'
 type LoadStatus = 'loading' | 'ready' | 'error'
@@ -27,6 +28,7 @@ type Story = {
   impression_id?: string
   byline?: string; minutes?: number; tone?: string; reason?: string
   source_name?: string; provider_name?: string; url?: string; image_url?: string; published_at?: string
+  related_ids?: string[]
   previously_exposed?: boolean
   ranking_score?: number | null; ranking_features?: Record<string, number> | null; ranking_preference_boost?: number
 }
@@ -65,10 +67,18 @@ type ProviderCheck = {
 type SourceHealth = { providers: ProviderCheck[]; recent_checks: ProviderCheck[]; history_scope: string }
 type Engagement = {
   served_items: number; viewport_exposures: number; previewed_items: number; publisher_clicked_items: number
+  feedback_action_counts?: { save: number; unsave: number; hide: number; unhide: number }
   exposure_rate: number | null; note: string
   position_funnel: { position: number; served: number; exposed: number; previewed: number; publisher_clicked: number }[]
 }
-type Preferences = { personalized: boolean; topics: string[]; country?: string }
+type Preferences = {
+  personalized: boolean; topics: string[]; country?: string
+  mutedPublishers?: string[]; mutedKeywords?: string[]; diversity?: 'focused' | 'balanced' | 'broad'
+}
+type SavedSearch = { id: string; query: string; country: string; timespan: '24h' | '7d'; saved_at?: string }
+type SearchResponse = Pick<Feed, 'impression_id' | 'profile_id' | 'source_mode' | 'source_message' | 'articles'> & {
+  surface?: 'search'; country?: string; timespan?: string; served_at?: string
+}
 type HistoryResponse = { entries: HistoryEntry[] }
 
 const navItems: { id: StudioPage; label: string; icon: typeof Activity }[] = [
@@ -82,6 +92,26 @@ const navItems: { id: StudioPage; label: string; icon: typeof Activity }[] = [
 function readLocal<T>(key: string, fallback: T): T {
   try { const value = localStorage.getItem(key); return value ? JSON.parse(value) as T : fallback }
   catch { return fallback }
+}
+
+function parsePreferenceList(value: string) {
+  return [...new Set(value.split(',').map((item) => item.trim().slice(0, 60)).filter(Boolean))].slice(0, 8)
+}
+
+function importedPreferences(value: Record<string, unknown>): Preferences {
+  const validCountries = new Set<string>(countryOptions.map(([code]) => code))
+  const validTopics = new Set<string>(categories.slice(1))
+  const list = (item: unknown) => Array.isArray(item) ? item.filter((entry): entry is string => typeof entry === 'string').slice(0, 8) : []
+  const topics = Array.isArray(value.topics) ? value.topics.filter((topic): topic is string => typeof topic === 'string' && validTopics.has(topic)) : ['technology']
+  const diversity = value.diversity === 'focused' || value.diversity === 'broad' || value.diversity === 'balanced' ? value.diversity : 'focused'
+  return {
+    personalized: value.personalized !== false,
+    topics,
+    country: typeof value.country === 'string' && validCountries.has(value.country) ? value.country : '',
+    mutedPublishers: list(value.mutedPublishers),
+    mutedKeywords: list(value.mutedKeywords),
+    diversity,
+  }
 }
 
 function storedStory(story: Story, impressionId?: string): Story {
@@ -98,14 +128,17 @@ export default function App() {
   const [profileId, setProfileId] = useState('technology')
   const [tab, setTab] = useState<ReaderTab>('for-you')
   const [readerPage, setReaderPage] = useState<ReaderPage>('feed')
-  const [libraryTab, setLibraryTab] = useState<'saved' | 'history'>('saved')
+  const [libraryTab, setLibraryTab] = useState<'saved' | 'history' | 'following'>('saved')
   const [category, setCategory] = useState<Category>('all')
   const [feed, setFeed] = useState<Feed | null>(null)
   const [history, setHistory] = useState<HistoryEntry[]>([])
   const [historyStatus, setHistoryStatus] = useState<LoadStatus>('loading')
   const [savedByProfile, setSavedByProfile] = useState<Record<string, Story[]>>(() => readLocal('newsrank.saved.v1', {}))
   const [hiddenByProfile, setHiddenByProfile] = useState<Record<string, string[]>>(() => readLocal('newsrank.hidden.v1', {}))
+  const [hiddenImpressionsByProfile, setHiddenImpressionsByProfile] = useState<Record<string, Record<string, string>>>(() => readLocal('newsrank.hidden-impressions.v1', {}))
   const [preferencesByProfile, setPreferencesByProfile] = useState<Record<string, Preferences>>(() => readLocal('newsrank.preferences.v1', {}))
+  const [savedSearchesByProfile, setSavedSearchesByProfile] = useState<Record<string, SavedSearch[]>>(() => readLocal('newsrank.searches.v1', {}))
+  const [followedTopicsByProfile, setFollowedTopicsByProfile] = useState<Record<string, string[]>>(() => readLocal('newsrank.followed-topics.v1', {}))
   const [results, setResults] = useState<Results | null>(null)
   const [health, setHealth] = useState<Health | null>(null)
   const [metrics, setMetrics] = useState<Metrics | null>(null)
@@ -120,6 +153,11 @@ export default function App() {
   const [loadingMore, setLoadingMore] = useState(false)
   const [loadMoreError, setLoadMoreError] = useState('')
   const [feedExposureFilter, setFeedExposureFilter] = useState<'all' | 'unexposed'>('all')
+  const [searchQuery, setSearchQuery] = useState('')
+  const [searchTimespan, setSearchTimespan] = useState<'24h' | '7d'>('24h')
+  const [searchResults, setSearchResults] = useState<SearchResponse | null>(null)
+  const [searching, setSearching] = useState(false)
+  const [searchError, setSearchError] = useState('')
   const [busy, setBusy] = useState(true)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
@@ -139,6 +177,8 @@ export default function App() {
   const preferences = preferencesByProfile[profileId] || { personalized: true, topics: ['technology'], country: '' }
   const saved = savedByProfile[profileId] || []
   const hidden = hiddenByProfile[profileId] || []
+  const savedSearches = savedSearchesByProfile[profileId] || []
+  const followedTopics = followedTopicsByProfile[profileId] || []
   const profile = profiles.find((item) => item.id === profileId)
   const stories = (feed?.articles || []).filter((story) => !hidden.includes(story.id))
   const noExposureCount = stories.filter((story) => !story.previously_exposed).length
@@ -156,6 +196,9 @@ export default function App() {
     try {
       const params = new URLSearchParams({ profile_id: profileId, tab: apiTab, category, limit: '20' })
       if (preferencesByProfile[profileId]?.country) params.set('country', preferencesByProfile[profileId].country!)
+      for (const publisher of preferencesByProfile[profileId]?.mutedPublishers || []) params.append('muted_publishers', publisher)
+      for (const phrase of preferencesByProfile[profileId]?.mutedKeywords || []) params.append('muted_title_phrases', phrase)
+      params.set('category_spread', apiTab === 'for-you' ? preferencesByProfile[profileId]?.diversity || 'focused' : 'focused')
       if (forceRefresh) params.set('refresh', 'true')
       const preferredTopics = apiTab === 'for-you' ? (preferencesByProfile[profileId]?.topics || ['technology']) : []
       if (preferredTopics.length) params.set('preferred_topics', preferredTopics.join(','))
@@ -194,6 +237,9 @@ export default function App() {
       const apiTab = tab === 'headlines' || preferencesByProfile[profileId]?.personalized === false ? 'trending' : 'for-you'
       const params = new URLSearchParams({ profile_id: profileId, tab: apiTab, category, limit: '20', cursor: currentFeed.next_cursor })
       if (preferencesByProfile[profileId]?.country) params.set('country', preferencesByProfile[profileId].country!)
+      for (const publisher of preferencesByProfile[profileId]?.mutedPublishers || []) params.append('muted_publishers', publisher)
+      for (const phrase of preferencesByProfile[profileId]?.mutedKeywords || []) params.append('muted_title_phrases', phrase)
+      params.set('category_spread', apiTab === 'for-you' ? preferencesByProfile[profileId]?.diversity || 'focused' : 'focused')
       const preferredTopics = apiTab === 'for-you' ? (preferencesByProfile[profileId]?.topics || ['technology']) : []
       if (preferredTopics.length) params.set('preferred_topics', preferredTopics.join(','))
       const hiddenIds = hiddenByProfile[profileId] || []
@@ -245,8 +291,11 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem('newsrank.saved.v1', JSON.stringify(savedByProfile))
     localStorage.setItem('newsrank.hidden.v1', JSON.stringify(hiddenByProfile))
+    localStorage.setItem('newsrank.hidden-impressions.v1', JSON.stringify(hiddenImpressionsByProfile))
     localStorage.setItem('newsrank.preferences.v1', JSON.stringify(preferencesByProfile))
-  }, [savedByProfile, hiddenByProfile, preferencesByProfile])
+    localStorage.setItem('newsrank.searches.v1', JSON.stringify(savedSearchesByProfile))
+    localStorage.setItem('newsrank.followed-topics.v1', JSON.stringify(followedTopicsByProfile))
+  }, [savedByProfile, hiddenByProfile, hiddenImpressionsByProfile, preferencesByProfile, savedSearchesByProfile, followedTopicsByProfile])
   useEffect(() => {
     fetch(`${API}/api/profiles`).then((response) => response.json()).then(setProfiles).catch(() => setError('The NewsRank API is not responding.'))
     void refreshEvidence()
@@ -268,9 +317,36 @@ export default function App() {
   }, [routeKey])
 
   function updatePreferences(patch: Partial<Preferences>) {
-    setPreferencesByProfile((current) => ({ ...current, [profileId]: { ...(current[profileId] || { personalized: true, topics: ['technology'] }), ...patch } }))
+    setPreferencesByProfile((current) => ({ ...current, [profileId]: { ...(current[profileId] || { personalized: true, topics: ['technology'], mutedPublishers: [], mutedKeywords: [], diversity: 'focused' }), ...patch } }))
   }
   function setRoute(next: ReaderPage) { setWorkspace('reader'); setReaderPage(next); setNotice('') }
+  async function performSearch(query = searchQuery, country = preferences.country || '', timespan = searchTimespan, forceRefresh = false) {
+    const normalizedQuery = query.trim()
+    if (normalizedQuery.length < 2 || normalizedQuery.length > 120) {
+      setSearchError('Enter a search between 2 and 120 characters.')
+      return
+    }
+    setSearchQuery(normalizedQuery); setSearchTimespan(timespan); setSearching(true); setSearchError(''); setSearchResults(null)
+    try {
+      const response = await fetch(`${API}/api/search`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query: normalizedQuery, profile_id: profileId, country: country || null, timespan, refresh: forceRefresh }),
+        cache: 'no-store',
+      })
+      const body = await response.json()
+      if (!response.ok) throw new Error(body.detail || 'News search is unavailable. Try again.')
+      setSearchResults({ ...body, articles: (body.articles || []).map((story: Story) => ({ ...story, impression_id: story.impression_id || body.impression_id })) })
+    } catch (searchFailure) {
+      setSearchError(searchFailure instanceof Error ? searchFailure.message : 'News search is unavailable. Try again.')
+    } finally { setSearching(false) }
+  }
+  function toggleSavedSearch(search: Omit<SavedSearch, 'id' | 'saved_at'>) {
+    const normalized = search.query.trim().toLowerCase()
+    const existing = savedSearches.find((item) => item.query.toLowerCase() === normalized && item.country === search.country && item.timespan === search.timespan)
+    setSavedSearchesByProfile((current) => ({ ...current, [profileId]: existing
+      ? (current[profileId] || []).filter((item) => item.id !== existing.id)
+      : [{ ...search, id: crypto.randomUUID(), saved_at: new Date().toISOString() }, ...(current[profileId] || [])] }))
+  }
   function recordEvent(articleId: string, eventType: 'preview_open' | 'publisher_click', impressionId = selectedImpressionId) {
     if (!impressionId) return Promise.reject(new Error('No feed impression is available.'))
     return fetch(`${API}/api/events`, {
@@ -278,6 +354,13 @@ export default function App() {
       body: JSON.stringify({ event_id: crypto.randomUUID(), impression_id: impressionId, profile_id: profileId, article_id: articleId, event_type: eventType }),
       keepalive: eventType === 'publisher_click',
     })
+  }
+  function recordFeedback(articleId: string, eventType: 'save' | 'unsave' | 'hide' | 'unhide', impressionId?: string) {
+    if (!impressionId) return
+    void fetch(`${API}/api/events`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ event_id: crypto.randomUUID(), impression_id: impressionId, profile_id: profileId, article_id: articleId, event_type: eventType }),
+    }).catch(() => undefined)
   }
   function recordExposure(articleId: string, impressionId: string) {
     if (!impressionId) return
@@ -299,11 +382,15 @@ export default function App() {
   }
   function toggleSaved(story: Story, impressionId = story.impression_id || feed?.impression_id) {
     const isSaved = saved.some((item) => item.id === story.id)
+    const actionImpression = isSaved ? saved.find((item) => item.id === story.id)?.impression_id || impressionId : impressionId
     setSavedByProfile((current) => ({ ...current, [profileId]: isSaved ? (current[profileId] || []).filter((item) => item.id !== story.id) : [storedStory(story, impressionId), ...(current[profileId] || [])] }))
+    recordFeedback(story.id, isSaved ? 'unsave' : 'save', actionImpression)
     setNotice(isSaved ? 'Removed from this browser’s saved stories.' : 'Saved in this browser for this demo profile.')
   }
   function hideStory(story: Story) {
     setHiddenByProfile((current) => ({ ...current, [profileId]: [...new Set([...(current[profileId] || []), story.id])]}))
+    setHiddenImpressionsByProfile((current) => ({ ...current, [profileId]: { ...(current[profileId] || {}), [story.id]: selectedImpressionId } }))
+    recordFeedback(story.id, 'hide', selectedImpressionId)
     setSelected(null); setNotice('Story hidden from this browser’s feed for this profile.')
   }
   async function clearHistory() {
@@ -312,11 +399,43 @@ export default function App() {
       if (!response.ok) throw new Error()
       await loadHistory()
       const updated = await fetch(`${API}/api/profiles`).then((r) => r.json())
-      setProfiles(updated); setNotice('This profile’s local interactions and viewport exposure records were cleared.')
+      setProfiles(updated); setNotice('This profile’s local interactions, save/hide feedback, and viewport exposure records were cleared.')
     } catch { setNotice('History could not be cleared. Check that the API is available.') }
   }
-  function clearSaved() { setSavedByProfile((current) => ({ ...current, [profileId]: [] })); setNotice('Saved stories cleared from this browser.') }
-  function restoreHidden() { setHiddenByProfile((current) => ({ ...current, [profileId]: [] })); setNotice('Hidden stories restored to this browser’s feed.') }
+  function clearSaved() { saved.forEach((story) => recordFeedback(story.id, 'unsave', story.impression_id)); setSavedByProfile((current) => ({ ...current, [profileId]: [] })); setNotice('Saved stories cleared from this browser.') }
+  function restoreHidden() {
+    for (const [articleId, impressionId] of Object.entries(hiddenImpressionsByProfile[profileId] || {})) recordFeedback(articleId, 'unhide', impressionId)
+    setHiddenByProfile((current) => ({ ...current, [profileId]: [] }))
+    setHiddenImpressionsByProfile((current) => ({ ...current, [profileId]: {} }))
+    setNotice('Hidden stories restored to this browser’s feed.')
+  }
+  function exportLocalReaderData() {
+    const data: LocalReaderData = {
+      saved, hidden, preferences: JSON.parse(JSON.stringify(preferences)), followedTopics, savedSearches,
+    }
+    const blob = new Blob([serializeReaderData(data)], { type: 'application/json' })
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url; link.download = `newsrank-reader-${profileId}.json`; link.click()
+    URL.revokeObjectURL(url)
+    setNotice('Browser-local Reader data exported. Server interaction history is excluded.')
+  }
+  async function importLocalReaderData(file: File, mode: 'merge' | 'replace') {
+    if (file.size > 1_048_576) { setNotice('Import file is larger than 1 MiB.'); return }
+    if (mode === 'replace' && !window.confirm(`Replace this browser’s saved stories, hidden stories, preferences, followed topics, and saved searches for ${profile?.name || profileId}?`)) return
+    const parsed = parseReaderDataExport(await file.text())
+    if (!parsed.ok) { setNotice(parsed.error); return }
+    try {
+      const current: LocalReaderData = { saved, hidden, preferences: JSON.parse(JSON.stringify(preferences)), followedTopics, savedSearches }
+      const combined = combineReaderData(current, parsed.value.data, mode)
+      setSavedByProfile((value) => ({ ...value, [profileId]: combined.saved }))
+      setHiddenByProfile((value) => ({ ...value, [profileId]: combined.hidden }))
+      setPreferencesByProfile((value) => ({ ...value, [profileId]: importedPreferences(combined.preferences) }))
+      setFollowedTopicsByProfile((value) => ({ ...value, [profileId]: combined.followedTopics }))
+      setSavedSearchesByProfile((value) => ({ ...value, [profileId]: combined.savedSearches.map((item) => ({ id: item.id, query: item.query, country: countryOptions.some(([code]) => code === item.country) ? item.country! : '', timespan: item.timespan === '7d' ? '7d' : '24h' })) }))
+      setNotice(`Reader data ${mode === 'merge' ? 'merged' : 'replaced'} for this browser profile. Server interaction history was not imported.`)
+    } catch (failure) { setNotice(failure instanceof Error ? failure.message : 'Reader data could not be imported.') }
+  }
 
   if (workspace === 'studio') return <ModelStudio
     page={studioPage} setPage={(page) => { setStudioPage(page); setStudioMenuOpen(false) }} menuOpen={studioMenuOpen}
@@ -326,10 +445,10 @@ export default function App() {
     metrics={metrics} metricsStatus={metricsStatus} loadTest={loadTest} sourceHealth={sourceHealth} engagement={engagement}
   />
 
-  const pageTitle = readerPage === 'preferences' ? 'Reading preferences' : readerPage === 'library' ? 'My library' : tab === 'headlines' ? 'Explore the headlines.' : 'Good reading starts here.'
+  const pageTitle = readerPage === 'preferences' ? 'Reading preferences' : readerPage === 'search' ? 'Search news.' : readerPage === 'library' ? 'My library' : tab === 'headlines' ? 'Explore the headlines.' : 'Good reading starts here.'
   return <div className="reader-app">
     <PrototypeNote>LOCAL DEMO · Live headlines · Learned ranker not deployed</PrototypeNote>
-    <ReaderHeader tab={tab} setTab={(next) => { setTab(next); setRoute('feed') }} page={readerPage} setRoute={setRoute}
+    <ReaderHeader tab={tab} setTab={(next) => { setTab(next); setRoute('feed') }} page={readerPage} setRoute={(next) => { setRoute(next); if (next === 'search' && !searchResults) setSearchError('') }}
       openStudio={() => setWorkspace('studio')} />
 
     {readerPage === 'preferences' ? <PreferencesPage
@@ -338,6 +457,7 @@ export default function App() {
       historyCount={profile?.history_count || 0} savedCount={saved.length} hiddenCount={hidden.length}
       onClearHistory={() => void clearHistory()} onRestoreHidden={restoreHidden} onClearSaved={clearSaved}
       onBack={() => setRoute('feed')} notice={notice} openStudio={() => setWorkspace('studio')}
+      onExportLocalData={exportLocalReaderData} onImportLocalData={(file, mode) => void importLocalReaderData(file, mode)}
     /> : <>
       <main className="reader-main" id="main-content">
         {readerPage === 'feed' ? <>
@@ -362,9 +482,9 @@ export default function App() {
           {!busy && !error && stories.length > 0 && visibleStories.length === 0 && <StateCard title="No stories without recorded exposure" message={feed?.has_more ? 'Load another page below to check for stories that have not been in view for this profile.' : 'Every currently available story has a recorded viewport exposure. This does not mean it was read.'} action={!feed?.has_more ? 'Show all stories' : undefined} onAction={() => setFeedExposureFilter('all')} />}
           {!busy && !error && visibleStories.length > 0 && <div className="reader-grid">
             <section className="feed-column" aria-label="News feed">
-              <LeadStory story={visibleStories[0]} saved={saved.some((item) => item.id === visibleStories[0].id)} onOpen={() => void openStory(visibleStories[0])} onSave={() => toggleSaved(visibleStories[0])} profileId={profileId} impressionId={visibleStories[0].impression_id || feed?.impression_id || ''} onExposure={recordExposure} />
+              <LeadStory story={visibleStories[0]} relatedStories={stories} onOpenRelated={(story) => void openStory(story)} saved={saved.some((item) => item.id === visibleStories[0].id)} onOpen={() => void openStory(visibleStories[0])} onSave={() => toggleSaved(visibleStories[0])} profileId={profileId} impressionId={visibleStories[0].impression_id || feed?.impression_id || ''} onExposure={recordExposure} />
               <div className="list-title"><h2>More {tab === 'headlines' ? 'headlines' : 'to explore'}</h2><span>{Math.max(0, visibleStories.length - 1)} stories</span></div>
-              <div className="story-list">{visibleStories.slice(1).map((story) => <StoryRow key={story.id} story={story} saved={saved.some((item) => item.id === story.id)} onOpen={() => void openStory(story)} onSave={() => toggleSaved(story)} profileId={profileId} impressionId={story.impression_id || feed?.impression_id || ''} onExposure={recordExposure} />)}</div>
+              <div className="story-list">{visibleStories.slice(1).map((story) => <StoryRow key={story.id} story={story} relatedStories={stories} onOpenRelated={(related) => void openStory(related)} saved={saved.some((item) => item.id === story.id)} onOpen={() => void openStory(story)} onSave={() => toggleSaved(story)} profileId={profileId} impressionId={story.impression_id || feed?.impression_id || ''} onExposure={recordExposure} />)}</div>
               <div className="feed-footer"><Sparkles size={19} /><div><strong>Your feed adapts to your interactions.</strong><span>Viewport exposure, preview openings, and publisher clicks are separate signals. None means the article was read.</span></div><span>{profile?.history_count || 0} INTERACTIONS <ArrowDownRight size={14} /></span></div>
             </section>
           </div>}
@@ -375,9 +495,33 @@ export default function App() {
               : stories.length > 0 ? <span>{feedExposureFilter === 'unexposed' && !visibleStories.length ? 'No further stories without recorded exposure are available.' : feed?.source_mode === 'live' || feed?.source_mode === 'live_cached' ? 'You’re caught up with the current headlines from these sources.' : 'You’re caught up with the stories in this demo feed.'}</span>
               : null}
           </div>}
+        </> : readerPage === 'search' ? <>
+          <section className="reader-intro"><div><div className="eyebrow">SEARCH THE NEWS</div><h1 ref={headingRef} tabIndex={-1}>{pageTitle}</h1><p>Search recent publisher headlines from GDELT. Results are separate from your recommendation feed.</p></div></section>
+          <form className="news-search" onSubmit={(event) => { event.preventDefault(); void performSearch() }}>
+            <label className="search-input"><Search size={19} /><span className="sr-only">Search query</span><input aria-label="Search query" value={searchQuery} onChange={(event) => setSearchQuery(event.target.value)} placeholder="Search topics, events, or phrases" maxLength={120} /></label>
+            <label>Time range<select aria-label="Search time range" value={searchTimespan} onChange={(event) => setSearchTimespan(event.target.value as '24h' | '7d')}><option value="24h">Past 24 hours</option><option value="7d">Past 7 days</option></select></label>
+            <label>Country<select aria-label="Search country" value={preferences.country || ''} onChange={(event) => updatePreferences({ country: event.target.value })}><option value="">Global</option>{countryOptions.map(([code, name]) => <option key={code} value={code}>{name}</option>)}</select></label>
+            <button className="button primary" type="submit" disabled={searching || searchQuery.trim().length < 2}>{searching ? <LoaderCircle size={15} className="spin" /> : <Search size={15} />}{searching ? 'Searching…' : 'Search'}</button>
+          </form>
+          <p className="search-privacy">Your query is sent to GDELT to retrieve headlines. NewsRank stores it only if you choose Save search, in this browser. Search results are not independently verified.</p>
+          {searchError && <StateCard title="Search unavailable" message={searchError} error />}
+          {searchResults && <>
+            <div className="search-result-head"><div><span className="source-badge badge-live"><i />{sourceName(searchResults.source_mode)}</span><span className="source-detail">{searchResults.articles.length} results · {searchResults.timespan === '7d' ? 'Past 7 days' : 'Past 24 hours'}{searchResults.country ? ` · ${countryOptions.find(([code]) => code === searchResults.country)?.[1] || searchResults.country}` : ''}</span></div>
+            <button className="button secondary" onClick={() => void performSearch(searchQuery, searchResults.country || '', searchResults.timespan === '7d' ? '7d' : '24h', true)} disabled={searching}><RefreshCw size={15} className={searching ? 'spin' : ''} />Refresh results</button>
+              <button className="button secondary" onClick={() => toggleSavedSearch({ query: searchQuery, country: searchResults.country || '', timespan: searchResults.timespan === '7d' ? '7d' : '24h' })}>
+                <Bookmark size={15} />{savedSearches.some((item) => item.query.toLowerCase() === searchQuery.trim().toLowerCase() && item.country === (searchResults.country || '') && item.timespan === (searchResults.timespan === '7d' ? '7d' : '24h')) ? 'Saved search' : 'Save search'}
+              </button></div>
+            {searchResults.source_message && <p className="search-source-message">{searchResults.source_message}</p>}
+            {searchResults.articles.length ? <div className="search-results story-list">{searchResults.articles.map((story) => <StoryRow key={story.id} story={story} relatedStories={searchResults.articles} onOpenRelated={(related) => void openStory(related, related.impression_id || searchResults.impression_id)} saved={saved.some((item) => item.id === story.id)} onOpen={() => void openStory(story, story.impression_id || searchResults.impression_id)} onSave={() => toggleSaved(story, story.impression_id || searchResults.impression_id)} />)}</div>
+              : <StateCard title="No matching headlines" message="Try a shorter query or a wider time range. NewsRank does not fill search results with demo stories." />}
+          </>}
         </> : <LibraryPage
           headingRef={headingRef} libraryTab={libraryTab} setLibraryTab={setLibraryTab} saved={saved} history={history}
-          historyStatus={historyStatus} historyCount={profile?.history_count || 0}
+          historyStatus={historyStatus} historyCount={profile?.history_count || 0} savedSearches={savedSearches} followedTopics={followedTopics}
+          onToggleFollow={(topic) => setFollowedTopicsByProfile((current) => ({ ...current, [profileId]: (current[profileId] || []).includes(topic) ? (current[profileId] || []).filter((item) => item !== topic) : [...(current[profileId] || []), topic] }))}
+          onRemoveSearch={(id) => setSavedSearchesByProfile((current) => ({ ...current, [profileId]: (current[profileId] || []).filter((item) => item.id !== id) }))}
+          onExploreTopic={(topic) => { setCategory(topic as Category); setTab('headlines'); setRoute('feed') }}
+          onRunSearch={(search) => { setSearchQuery(search.query); setSearchTimespan(search.timespan); setRoute('search'); void performSearch(search.query, search.country, search.timespan) }}
           onOpen={(story, impressionId) => void openStory(story, impressionId)} onSave={(story) => toggleSaved(story)} setRoute={setRoute}
         />}
       </main>
@@ -418,6 +562,7 @@ function ReaderHeader({ tab, setTab, page, setRoute, openStudio }: {
     <nav className="reader-nav" aria-label="Reader navigation">
       <button className={page === 'feed' && tab === 'for-you' ? 'active' : ''} aria-current={page === 'feed' && tab === 'for-you' ? 'page' : undefined} onClick={() => setTab('for-you')}>For you</button>
       <button className={page === 'feed' && tab === 'headlines' ? 'active' : ''} aria-current={page === 'feed' && tab === 'headlines' ? 'page' : undefined} onClick={() => setTab('headlines')}>Headlines</button>
+      <button className={page === 'search' ? 'active' : ''} aria-current={page === 'search' ? 'page' : undefined} onClick={() => setRoute('search')}>Search</button>
       <button className={page === 'library' ? 'active' : ''} aria-current={page === 'library' ? 'page' : undefined} onClick={() => setRoute('library')}>My library</button>
     </nav>
     <div className="reader-actions"><button className="button icon-control" aria-label="Reading preferences" title="Reading preferences" onClick={() => setRoute('preferences')}><SlidersHorizontal size={17} /></button>
@@ -481,61 +626,88 @@ function useViewportExposure(articleId: string, impressionId: string, profileId:
   return targetRef
 }
 
-function LeadStory({ story, saved, onOpen, onSave, profileId = '', impressionId = '', onExposure }: { story: Story; saved: boolean; onOpen: () => void; onSave: () => void; profileId?: string; impressionId?: string; onExposure?: (articleId: string, impressionId: string) => void }) {
+function LeadStory({ story, saved, onOpen, onSave, profileId = '', impressionId = '', onExposure, relatedStories = [], onOpenRelated }: { story: Story; saved: boolean; onOpen: () => void; onSave: () => void; profileId?: string; impressionId?: string; onExposure?: (articleId: string, impressionId: string) => void; relatedStories?: Story[]; onOpenRelated?: (story: Story) => void }) {
   const exposureRef = useViewportExposure(story.id, impressionId, profileId, onExposure)
   return <article ref={exposureRef} data-testid="story-card" data-article-id={story.id} className="lead-card"><StoryImage story={story} className="lead-image" /><div className="lead-copy">
     <div className="story-meta"><strong>{story.category}</strong><span>·</span><span>{story.source_name || story.subcategory || 'Sample story'}</span><span>·</span><time title={story.provider_name === 'GDELT' ? 'First seen by GDELT; shown in your local time' : 'Publisher-reported time; shown in your local time'} dateTime={story.published_at || undefined}>{formatPublishedAt(story.published_at, story.provider_name)}</time>{story.previously_exposed && <span className="exposure-badge">Previously in view</span>}</div>
     {!story.source_name && <div className="lead-source">ORIGINAL NEWSRANK SAMPLE</div>}
     <h2>{story.title}</h2>{story.summary && <p>{story.summary}</p>}
     {isPersonalizedReason(story.reason) && <div className="lead-reason"><Sparkles size={16} />{story.reason}</div>}
+    <RelatedCoverage story={story} stories={relatedStories} onOpen={onOpenRelated} />
     <div className="lead-actions"><button className="button primary" onClick={onOpen}>Read preview <ArrowRight size={15} /></button><button className="button icon-control" aria-label={saved ? 'Remove saved story' : 'Save story'} aria-pressed={saved} onClick={onSave}><Bookmark size={17} fill={saved ? 'currentColor' : 'none'} /></button></div>
   </div></article>
 }
 
-function StoryRow({ story, saved, onOpen, onSave, profileId = '', impressionId = '', onExposure }: { story: Story; saved: boolean; onOpen: () => void; onSave: () => void; profileId?: string; impressionId?: string; onExposure?: (articleId: string, impressionId: string) => void }) {
+function StoryRow({ story, saved, onOpen, onSave, profileId = '', impressionId = '', onExposure, relatedStories = [], onOpenRelated }: { story: Story; saved: boolean; onOpen: () => void; onSave: () => void; profileId?: string; impressionId?: string; onExposure?: (articleId: string, impressionId: string) => void; relatedStories?: Story[]; onOpenRelated?: (story: Story) => void }) {
   const exposureRef = useViewportExposure(story.id, impressionId, profileId, onExposure)
-  return <article ref={exposureRef} data-testid="story-card" data-article-id={story.id} className="story-row"><button className="row-open" onClick={onOpen} aria-label={`Read preview: ${story.title}`}><StoryImage story={story} className="row-image" /><span className="row-copy"><span className="story-meta"><strong>{story.category}</strong><span>·</span><span>{story.source_name || story.subcategory || 'Sample story'}</span><span>·</span><time title={story.provider_name === 'GDELT' ? 'First seen by GDELT; shown in your local time' : 'Publisher-reported time; shown in your local time'} dateTime={story.published_at || undefined}>{formatPublishedAt(story.published_at, story.provider_name)}</time>{story.previously_exposed && <span className="exposure-badge">Previously in view</span>}</span><strong className="row-title">{story.title}</strong>{story.summary && <span className="row-summary">{story.summary}</span>}{isPersonalizedReason(story.reason) && <span className="row-reason"><Sparkles size={13} />{story.reason}</span>}</span></button><button className="button icon-control row-save" aria-label={saved ? 'Remove saved story' : 'Save story'} aria-pressed={saved} onClick={onSave}><Bookmark size={17} fill={saved ? 'currentColor' : 'none'} /></button></article>
+  return <article ref={exposureRef} data-testid="story-card" data-article-id={story.id} className="story-row"><button className="row-open" onClick={onOpen} aria-label={`Read preview: ${story.title}`}><StoryImage story={story} className="row-image" /><span className="row-copy"><span className="story-meta"><strong>{story.category}</strong><span>·</span><span>{story.source_name || story.subcategory || 'Sample story'}</span><span>·</span><time title={story.provider_name === 'GDELT' ? 'First seen by GDELT; shown in your local time' : 'Publisher-reported time; shown in your local time'} dateTime={story.published_at || undefined}>{formatPublishedAt(story.published_at, story.provider_name)}</time>{story.previously_exposed && <span className="exposure-badge">Previously in view</span>}</span><strong className="row-title">{story.title}</strong>{story.summary && <span className="row-summary">{story.summary}</span>}{isPersonalizedReason(story.reason) && <span className="row-reason"><Sparkles size={13} />{story.reason}</span>}</span></button><button className="button icon-control row-save" aria-label={saved ? 'Remove saved story' : 'Save story'} aria-pressed={saved} onClick={onSave}><Bookmark size={17} fill={saved ? 'currentColor' : 'none'} /></button><RelatedCoverage story={story} stories={relatedStories} onOpen={onOpenRelated} /></article>
 }
 
-function LibraryPage({ headingRef, libraryTab, setLibraryTab, saved, history, historyStatus, historyCount, onOpen, onSave, setRoute }: {
-  headingRef: RefObject<HTMLHeadingElement>; libraryTab: 'saved' | 'history'; setLibraryTab: (tab: 'saved' | 'history') => void
-  saved: Story[]; history: HistoryEntry[]; historyStatus: LoadStatus; historyCount: number
+function RelatedCoverage({ story, stories, onOpen }: { story: Story; stories: Story[]; onOpen?: (story: Story) => void }) {
+  const related = (story.related_ids || []).map((id) => stories.find((item) => item.id === id)).filter((item): item is Story => Boolean(item))
+  if (!related.length) return null
+  return <div className="related-coverage"><strong>Potentially related coverage</strong>{related.map((item) => <button key={item.id} onClick={() => onOpen?.(item)}>{item.source_name || 'Publisher'} · {item.title}</button>)}<span>Title and date similarity is a discovery hint; it does not establish accuracy or corroboration.</span></div>
+}
+
+function LibraryPage({ headingRef, libraryTab, setLibraryTab, saved, history, historyStatus, historyCount, savedSearches, followedTopics, onToggleFollow, onRemoveSearch, onExploreTopic, onRunSearch, onOpen, onSave, setRoute }: {
+  headingRef: RefObject<HTMLHeadingElement>; libraryTab: 'saved' | 'history' | 'following'; setLibraryTab: (tab: 'saved' | 'history' | 'following') => void
+  saved: Story[]; history: HistoryEntry[]; historyStatus: LoadStatus; historyCount: number; savedSearches: SavedSearch[]; followedTopics: string[]
+  onToggleFollow: (topic: string) => void; onRemoveSearch: (id: string) => void; onExploreTopic: (topic: string) => void; onRunSearch: (search: SavedSearch) => void
   onOpen: (story: Story, impressionId?: string) => void; onSave: (story: Story) => void; setRoute: (page: ReaderPage) => void
 }) {
-  const empty = libraryTab === 'saved' ? saved.length === 0 : historyStatus === 'ready' && history.length === 0
+  const empty = libraryTab === 'saved' ? saved.length === 0 : libraryTab === 'history' ? historyStatus === 'ready' && history.length === 0 : !followedTopics.length && !savedSearches.length
   return <>
-    <section className="page-heading library-heading"><div className="eyebrow">YOUR READING SPACE</div><h1 ref={headingRef} tabIndex={-1}>My library</h1><p>Keep track of your saved stories and local preview activity.</p></section>
-    <div className="library-grid"><main className="library-main"><div className="library-toolbar"><div className="segmented"><button className={libraryTab === 'saved' ? 'active' : ''} onClick={() => setLibraryTab('saved')}>Saved ({saved.length})</button><button className={libraryTab === 'history' ? 'active' : ''} onClick={() => setLibraryTab('history')}>History ({historyCount})</button></div><span className="local-label">LOCAL DEMO</span></div>
+    <section className="page-heading library-heading"><div className="eyebrow">YOUR READING SPACE</div><h1 ref={headingRef} tabIndex={-1}>My library</h1><p>Keep track of saved stories, local preview activity, topics, and searches.</p></section>
+    <div className="library-grid"><main className="library-main"><div className="library-toolbar"><div className="segmented"><button className={libraryTab === 'saved' ? 'active' : ''} onClick={() => setLibraryTab('saved')}>Saved ({saved.length})</button><button className={libraryTab === 'history' ? 'active' : ''} onClick={() => setLibraryTab('history')}>History ({historyCount})</button><button className={libraryTab === 'following' ? 'active' : ''} onClick={() => setLibraryTab('following')}>Following ({followedTopics.length + savedSearches.length})</button></div><span className="local-label">LOCAL DEMO</span></div>
       {libraryTab === 'history' && historyStatus === 'loading' && <StateCard title="Loading history" message="Reading this profile’s local interaction log." loading />}
       {libraryTab === 'history' && historyStatus === 'error' && <StateCard title="History unavailable" message="The local NewsRank API could not load interaction history." />}
-      {empty && <div className="library-empty"><span className="empty-icon"><Bookmark size={19} /></span><strong>{libraryTab === 'saved' ? 'No saved stories yet' : 'No recent activity yet'}</strong><p>{libraryTab === 'saved' ? 'Save stories you want to revisit.' : 'Preview openings and publisher clicks appear here. They are not proof of reading.'}</p><button className="button primary" onClick={() => setRoute('feed')}>Explore your feed</button></div>}
+      {empty && <div className="library-empty"><span className="empty-icon"><Bookmark size={19} /></span><strong>{libraryTab === 'saved' ? 'No saved stories yet' : libraryTab === 'history' ? 'No recent activity yet' : 'Nothing followed yet'}</strong><p>{libraryTab === 'saved' ? 'Save stories you want to revisit.' : libraryTab === 'history' ? 'Preview openings and publisher clicks appear here. They are not proof of reading.' : 'Follow topics from here or save a search to keep it in this browser.'}</p><button className="button primary" onClick={() => setRoute(libraryTab === 'following' ? 'search' : 'feed')}>{libraryTab === 'following' ? 'Search news' : 'Explore your feed'}</button></div>}
       {!empty && libraryTab === 'saved' && <div className="library-list">{saved.map((story) => <StoryRow key={story.id} story={story} saved onOpen={() => onOpen(story, story.impression_id)} onSave={() => onSave(story)} />)}</div>}
       {!empty && libraryTab === 'history' && historyStatus === 'ready' && <div className="history-list">{history.map((entry, index) => <button className="history-item" key={`${entry.happened_at}-${index}`} onClick={() => onOpen(entry.article, entry.impression_id || undefined)}><span className="history-type"><Clock3 size={14} />{eventLabel(entry.event_type)}</span><strong>{entry.article.title || entry.article.id}</strong><span>{entry.article.category || 'Story'} · {formatDateTime(entry.happened_at)}</span></button>)}</div>}
+      {!empty && libraryTab === 'following' && <div className="following-layout">
+        <section className="preferences-card"><h2>Topics <span className="local-label">LOCAL ONLY</span></h2><p className="following-note">Choose topics to keep on this profile. Explore opens publisher headlines filtered to that category.</p><div className="topic-chips">{categories.slice(1).map((topic) => <button key={topic} className={followedTopics.includes(topic) ? 'selected' : ''} aria-pressed={followedTopics.includes(topic)} onClick={() => onToggleFollow(topic)}>{followedTopics.includes(topic) ? 'Following · ' : 'Follow · '}{capitalize(topic)}</button>)}</div>
+          {followedTopics.length > 0 && <div className="following-topics">{followedTopics.map((topic) => <div className="following-item" key={topic}><strong>{capitalize(topic)}</strong><button className="button secondary" onClick={() => onExploreTopic(topic)}>Explore headlines</button></div>)}</div>}
+        </section>
+        <section className="preferences-card"><h2>Saved searches <span className="local-label">NO ALERTS</span></h2><p className="following-note">Saved search settings stay in this browser. They do not run in the background or send notifications.</p>
+          {savedSearches.length ? <div className="saved-search-list">{savedSearches.map((item) => <div className="following-item" key={item.id}><button className="saved-search-open" onClick={() => onRunSearch(item)}><strong>{item.query}</strong><span>{item.timespan === '7d' ? 'Past 7 days' : 'Past 24 hours'}{item.country ? ` · ${countryOptions.find(([code]) => code === item.country)?.[1] || item.country}` : ' · Global'}</span></button><button className="button secondary" onClick={() => onRemoveSearch(item.id)}>Remove</button></div>)}</div> : <p className="following-note">No saved searches yet.</p>}
+          <button className="button secondary" onClick={() => setRoute('search')}><Search size={15} />Search news</button>
+        </section>
+      </div>}
       <div className="notice-box library-notice"><Info size={16} />Saved stories and hidden states stay in this browser. History is stored in local SQLite; an interaction does not mean an article was read.</div>
     </main></div>
   </>
 }
 
-function PreferencesPage({ headingRef, profile, profileId, setProfileId, profiles, preferences, updatePreferences, setCategory, historyCount, savedCount, hiddenCount, onClearHistory, onRestoreHidden, onClearSaved, onBack, notice, openStudio }: {
+function PreferencesPage({ headingRef, profile, profileId, setProfileId, profiles, preferences, updatePreferences, setCategory, historyCount, savedCount, hiddenCount, onClearHistory, onRestoreHidden, onClearSaved, onBack, notice, openStudio, onExportLocalData, onImportLocalData }: {
   headingRef: RefObject<HTMLHeadingElement>; profile?: Profile; profileId: string; setProfileId: (id: string) => void; profiles: Profile[]
   preferences: Preferences; updatePreferences: (patch: Partial<Preferences>) => void; setCategory: (category: Category) => void
   historyCount: number; savedCount: number; hiddenCount: number; onClearHistory: () => void; onRestoreHidden: () => void; onClearSaved: () => void; onBack: () => void; notice: string; openStudio: () => void
+  onExportLocalData: () => void; onImportLocalData: (file: File, mode: 'merge' | 'replace') => void
 }) {
+  const importRef = useRef<HTMLInputElement>(null)
+  const [importMode, setImportMode] = useState<'merge' | 'replace'>('merge')
   return <main className="preferences-page">
     <section className="page-heading"><div className="eyebrow">YOUR ACCOUNT</div><h1 ref={headingRef} tabIndex={-1}>Reading preferences</h1><p>Choose how NewsRank personalizes your experience.</p></section>
     <div className="notice-box preferences-notice"><Info size={17} /><span><strong>Local demo controls.</strong> Profile settings and saved stories stay in this browser. Interaction history is stored in local SQLite and is not tied to an authenticated account.</span></div>
     <div className="preferences-grid"><section className="preferences-card"><h2>Personalization <SlidersHorizontal size={17} /></h2>
       <div className="preference-row"><div><strong>Personalized ordering</strong><p>Use local interaction history for For You ordering. Live headlines without matching history keep provider order.</p></div><button role="switch" aria-checked={preferences.personalized} className={`switch ${preferences.personalized ? 'on' : ''}`} onClick={() => updatePreferences({ personalized: !preferences.personalized })}><span /></button></div>
+      <div className="preference-row"><div><strong>Topic spread</strong><p>For You only. Headlines keep their provider order; this changes no model features or scores.</p></div><select aria-label="Topic spread" value={preferences.diversity || 'focused'} onChange={(event) => updatePreferences({ diversity: event.target.value as Preferences['diversity'] })}><option value="focused">Focused</option><option value="balanced">Balanced</option><option value="broad">Broaden topics</option></select></div>
       <div className="preference-row"><div><strong>Reader profile</strong><p>Switch between seeded demonstration profiles.</p></div><select value={profileId} onChange={(event) => setProfileId(event.target.value)}>{profiles.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select></div>
       <div className="topic-preferences"><strong>Topic preferences</strong><p>For You gives selected topics a small local ranking boost. This explicit preference is separate from model training and offline MIND results.</p><div className="topic-chips">{categories.slice(1).map((topic) => <button key={topic} className={preferences.topics.includes(topic) ? 'selected' : ''} aria-pressed={preferences.topics.includes(topic)} onClick={() => { const topics = preferences.topics.includes(topic) ? preferences.topics.filter((item) => item !== topic) : [...preferences.topics, topic]; updatePreferences({ topics }) }}>{capitalize(topic)}</button>)}</div></div>
       <p className="profile-description">Current profile: {profile?.description || 'Demo profile'}.</p>
     </section><section className="preferences-card"><h2>Privacy & local activity <ShieldCheck size={18} /></h2>
-      <div className="activity-row"><div><strong>Preview history</strong><p>{historyCount} entries, including demo seeds if present.</p></div><button className="button secondary" onClick={() => { if (window.confirm('Clear this profile’s interactions and viewport exposure records? This cannot be undone.')) onClearHistory() }}>Clear history</button></div>
+      <div className="mute-controls"><label><strong>Muted publisher names or domains</strong><span>Up to 8 entries. Names match the full source label; domains match that host and subdomains.</span><input aria-label="Muted publisher names or domains" value={(preferences.mutedPublishers || []).join(', ')} onChange={(event) => updatePreferences({ mutedPublishers: parsePreferenceList(event.target.value) })} placeholder="Separate entries with commas" /></label>
+        <label><strong>Muted title phrases</strong><span>Up to 8 case-insensitive phrase matches in headline titles.</span><input aria-label="Muted title phrases" value={(preferences.mutedKeywords || []).join(', ')} onChange={(event) => updatePreferences({ mutedKeywords: parsePreferenceList(event.target.value) })} placeholder="Example: election, match result" /></label>
+        <p>Mute settings stay in this browser and are sent to your local NewsRank API when loading headlines.</p></div>
+      <div className="activity-row"><div><strong>Preview history</strong><p>{historyCount} entries, including demo seeds if present.</p></div><button className="button secondary" onClick={() => { if (window.confirm('Clear this profile’s interactions, save/hide feedback, and viewport exposure records? This cannot be undone.')) onClearHistory() }}>Clear history</button></div>
       <div className="activity-row"><div><strong>Hidden stories</strong><p>{hiddenCount} hidden in this browser for this profile.</p></div><button className="button secondary" onClick={onRestoreHidden} disabled={!hiddenCount}>Restore</button></div>
       <div className="activity-row"><div><strong>Saved stories</strong><p>{savedCount} saved in this browser.</p></div><button className="button secondary" onClick={onClearSaved} disabled={!savedCount}>Clear saved</button></div>
       {notice && <div className="notice-box" role="status">{notice}</div>}
       <p className="local-footnote">Saved stories and preferences use browser storage. This demo profile is local and has no sign-in.</p>
     </section></div>
+    <section className="preferences-card portability-card"><h2>Backup this browser’s Reader data <Database size={17} /></h2><p>Export or import saved stories, hidden IDs, preferences, followed topics, and saved searches for the selected profile. Server interaction history and credentials are excluded.</p>
+      <div className="portability-actions"><button className="button secondary" onClick={onExportLocalData}>Export JSON</button><label>Import mode<select aria-label="Import mode" value={importMode} onChange={(event) => setImportMode(event.target.value as 'merge' | 'replace')}><option value="merge">Merge</option><option value="replace">Replace</option></select></label><button className="button secondary" onClick={() => importRef.current?.click()}>Choose JSON file</button><input ref={importRef} className="sr-only" type="file" accept="application/json,.json" aria-label="Choose Reader data export" onChange={(event) => { const file = event.target.files?.[0]; if (file) onImportLocalData(file, importMode); event.target.value = '' }} /></div>
+    </section>
     <button className="button primary back-button" onClick={onBack}>Back to my feed <ArrowRight size={16} /></button>
     <ReaderFooter openStudio={openStudio} />
   </main>
@@ -614,7 +786,7 @@ function OverviewScreen({ feed, source, modelState, reportState, apiState, metri
     <div className="studio-two-col lower-panels"><section className="studio-card"><PanelTitle title="Current data modes" subtitle="Keep live and research evidence separate" />
       <KeyValue label="Reader feed" value={source} /><KeyValue label="Current ranker" value={feed?.ranking_mode || 'Not reported'} /><KeyValue label="Live learned model" value="Disabled pending qualification" /><KeyValue label="Offline dataset" value={results?.dataset || 'MIND-small · not attached'} />
     </section><section className="studio-card"><PanelTitle title="Local load test" subtitle="Values appear only after scripts/load_test.py has been run" />{loadTest?.available ? <><div className="metric-grid four"><Metric label="p50" value={formatMilliseconds(loadTest.p50_latency_ms)} /><Metric label="p95" value={formatMilliseconds(loadTest.p95_latency_ms)} /><Metric label="Throughput" value={loadTest.request_rate_per_second == null ? '—' : `${loadTest.request_rate_per_second.toFixed(2)} req/s`} /><Metric label="Error rate" value={loadTest.error_rate == null ? '—' : `${(loadTest.error_rate * 100).toFixed(2)}%`} /></div><p className="footnote">{loadTest.requests} requests · concurrency {loadTest.concurrency} · {loadTest.measurement || 'local run'}</p></> : <p className="footnote">{loadTest?.message || 'No local load-test report is attached.'}</p>}{metricsStatus === 'ready' && <p className="footnote">Current API process: {metrics?.requests ?? 0} request samples · p95 {formatMilliseconds(metrics?.p95_ms)}.</p>}</section></div>
-    {engagement && <section className="studio-card lower-panels"><PanelTitle title="Reader funnel" subtitle="Unique impression items with each recorded action" /><div className="metric-grid four"><Metric label="Served items" value={`${engagement.served_items}`} /><Metric label="Viewport exposures" value={`${engagement.viewport_exposures}`} /><Metric label="Previewed items" value={`${engagement.previewed_items}`} /><Metric label="Publisher-clicked items" value={`${engagement.publisher_clicked_items}`} /></div><p className="evidence-caption">{engagement.note} These local demo counts are descriptive and do not establish reader behavior.</p>{engagement.position_funnel.length > 0 && <div className="data-table-wrap"><table><thead><tr><th>Position</th><th>Served</th><th>Exposed</th><th>Previewed</th><th>Publisher clicked</th></tr></thead><tbody>{engagement.position_funnel.map((row) => <tr key={row.position}><td>{row.position}</td><td>{row.served}</td><td>{row.exposed}</td><td>{row.previewed}</td><td>{row.publisher_clicked}</td></tr>)}</tbody></table></div>}</section>}
+    {engagement && <section className="studio-card lower-panels"><PanelTitle title="Reader funnel" subtitle="Unique impression items with each recorded action" /><div className="metric-grid four"><Metric label="Served items" value={`${engagement.served_items}`} /><Metric label="Viewport exposures" value={`${engagement.viewport_exposures}`} /><Metric label="Previewed items" value={`${engagement.previewed_items}`} /><Metric label="Publisher-clicked items" value={`${engagement.publisher_clicked_items}`} /></div><p className="evidence-caption">{engagement.note} These local demo counts are descriptive and do not establish reader behavior.</p>{engagement.position_funnel.length > 0 && <div className="data-table-wrap"><table><thead><tr><th>Position</th><th>Served</th><th>Exposed</th><th>Previewed</th><th>Publisher clicked</th></tr></thead><tbody>{engagement.position_funnel.map((row) => <tr key={row.position}><td>{row.position}</td><td>{row.served}</td><td>{row.exposed}</td><td>{row.previewed}</td><td>{row.publisher_clicked}</td></tr>)}</tbody></table></div>}{engagement.feedback_action_counts && <div className="feedback-signals"><h3>Save and hide feedback actions</h3><div className="metric-grid four"><Metric label="Save" value={`${engagement.feedback_action_counts.save}`} /><Metric label="Unsave" value={`${engagement.feedback_action_counts.unsave}`} /><Metric label="Hide" value={`${engagement.feedback_action_counts.hide}`} /><Metric label="Unhide" value={`${engagement.feedback_action_counts.unhide}`} /></div><p className="evidence-caption">These are action counts, not current saved or hidden totals. They are excluded from history-based ranking.</p></div>}</section>}
   </>
 }
 

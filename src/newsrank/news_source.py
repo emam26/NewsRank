@@ -25,9 +25,16 @@ CACHE_SECONDS = 60 * 60
 STALE_SECONDS = 2 * 60 * 60
 ERROR_RETRY_SECONDS = 60
 REQUEST_TIMEOUT_SECONDS = 4
+SEARCH_MAX_QUERY_LENGTH = 160
+SEARCH_RESULT_LIMIT = 20
+SEARCH_CACHE_MAX_ENTRIES = 128
+SEARCH_TIMESPANS = {"24h", "7d"}
 _cache: dict[tuple[str, str], tuple[float, list[dict]]] = {}
 _retry_after: dict[tuple[str, str], float] = {}
 _cache_lock = Lock()
+_search_cache: dict[tuple[str, str, str], tuple[float, list[dict]]] = {}
+_search_retry_after: dict[tuple[str, str, str], float] = {}
+_search_cache_lock = Lock()
 _free_request_lock = Lock()
 _status_lock = Lock()
 _provider_history: deque[dict] = deque(maxlen=500)
@@ -120,6 +127,71 @@ def fetch_headlines(category: str, *, country: str = "", force_refresh: bool = F
         if cached and time.monotonic() - cached[0] < STALE_SECONDS:
             return [dict(article) for article in cached[1]], "stale"
         return [], "unavailable"
+
+
+def normalize_search_query(query: str) -> str:
+    """Reduce user input to a bounded plain-text phrase for GDELT query syntax."""
+    text = " ".join(str(query).split())
+    if not text or len(text) > SEARCH_MAX_QUERY_LENGTH:
+        raise ValueError("Invalid search query")
+    # Keep words and simple intra-word apostrophe/hyphen punctuation only. Wrapping
+    # this phrase below prevents user input from supplying GDELT operators/filters.
+    words = re.findall(r"[\w]+(?:[-'’][\w]+)*", text, flags=re.UNICODE)
+    normalized = " ".join(words)
+    if not normalized:
+        raise ValueError("Invalid search query")
+    return normalized
+
+
+def fetch_search_headlines(
+    query: str,
+    *,
+    country: str = "",
+    timespan: str = "24h",
+    force_refresh: bool = False,
+) -> tuple[list[dict], str]:
+    """Search GDELT and cache by normalized query, country, and time window."""
+    normalized_query = normalize_search_query(query)
+    country = country.upper()
+    if country and country not in COUNTRIES:
+        raise ValueError("Unsupported country selection")
+    if timespan not in SEARCH_TIMESPANS:
+        raise ValueError("Unsupported search time range")
+    cache_key = (normalized_query.casefold(), country, timespan)
+    now = time.monotonic()
+    with _search_cache_lock:
+        cached = _search_cache.get(cache_key)
+        if cached and not force_refresh and now - cached[0] < CACHE_SECONDS:
+            return [dict(article) for article in cached[1]], "live"
+        if not force_refresh and _search_retry_after.get(cache_key, 0) > now:
+            if cached and now - cached[0] < STALE_SECONDS:
+                return [dict(article) for article in cached[1]], "stale"
+            return [], "unavailable"
+
+    try:
+        articles = _request_gdelt_search(normalized_query, country=country, timespan=timespan)
+    except (OSError, ValueError, NewsSourceError):
+        articles = None
+
+    if articles is not None:
+        with _search_cache_lock:
+            _search_cache[cache_key] = (time.monotonic(), articles)
+            _search_retry_after.pop(cache_key, None)
+            while len(_search_cache) > SEARCH_CACHE_MAX_ENTRIES:
+                oldest = min(_search_cache, key=lambda key: _search_cache[key][0])
+                _search_cache.pop(oldest, None)
+                _search_retry_after.pop(oldest, None)
+        return [dict(article) for article in articles], "live"
+
+    with _search_cache_lock:
+        _search_retry_after[cache_key] = time.monotonic() + ERROR_RETRY_SECONDS
+        while len(_search_retry_after) > SEARCH_CACHE_MAX_ENTRIES:
+            oldest_retry = min(_search_retry_after, key=_search_retry_after.get)
+            _search_retry_after.pop(oldest_retry, None)
+        cached = _search_cache.get(cache_key)
+        if cached and time.monotonic() - cached[0] < STALE_SECONDS:
+            return [dict(article) for article in cached[1]], "stale"
+    return [], "unavailable"
 
 
 def can_fetch_gnews_page(page: int) -> bool:
@@ -258,13 +330,34 @@ def _request_gdelt(category: str, country: str = "") -> list[dict]:
         "sports": '(sports OR football OR soccer OR cricket OR tennis OR basketball)',
         "entertainment": '(entertainment OR film OR movie OR music OR celebrities OR culture)',
     }[category]
+    return _request_gdelt_query(terms, category, country=country, timespan="24h", maxrecords=10)
+
+
+def _request_gdelt_search(query: str, *, country: str = "", timespan: str = "24h") -> list[dict]:
+    normalized_query = normalize_search_query(query)
+    if timespan not in SEARCH_TIMESPANS:
+        raise ValueError("Unsupported search time range")
+    return _request_gdelt_query(
+        f'"{normalized_query}"', "general", country=country, timespan=timespan,
+        maxrecords=SEARCH_RESULT_LIMIT,
+    )
+
+
+def _request_gdelt_query(
+    query_text: str,
+    category: str,
+    *,
+    country: str = "",
+    timespan: str = "24h",
+    maxrecords: int = 10,
+) -> list[dict]:
     source_country = f" sourcecountry:{COUNTRIES[country][1]}" if country in COUNTRIES else ""
     query = urlencode({
-        "query": f"{terms}{source_country} sourcelang:english",
+        "query": f"{query_text}{source_country} sourcelang:english",
         "mode": "ArtList",
         "format": "json",
-        "maxrecords": 10,
-        "timespan": "24h",
+        "maxrecords": maxrecords,
+        "timespan": timespan,
         "sort": "DateDesc",
     })
     request = Request(
@@ -308,7 +401,7 @@ def _request_gdelt(category: str, country: str = "") -> list[dict]:
             "provider_rank": len(result),
             "provider_name": "GDELT",
         })
-    return result
+    return result[:maxrecords]
 
 
 def _request_rss(feed_url: str, category: str) -> list[dict]:
@@ -587,3 +680,6 @@ def clear_cache() -> None:
         _cache.clear()
         _gnews_page_cache.clear()
         _retry_after.clear()
+    with _search_cache_lock:
+        _search_cache.clear()
+        _search_retry_after.clear()

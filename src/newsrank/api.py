@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import time
 from typing import Annotated, Literal
@@ -11,14 +12,24 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import Lock
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from .features import FEATURE_CONTRACT_VERSION
 from .recommender import TOPIC_PREFERENCE_BOOST, get_ranker_status, load_catalog, rank_articles
-from .news_source import COUNTRIES, can_fetch_gnews_page, fetch_gnews_page, fetch_headlines, get_source_status
+from .news_source import (
+    COUNTRIES,
+    can_fetch_gnews_page,
+    fetch_gnews_page,
+    fetch_headlines,
+    fetch_search_headlines,
+    get_source_status,
+    normalize_search_query,
+)
+from .related import related_coverage
 
 ROOT = Path(__file__).resolve().parents[2]
 DB_PATH = Path(os.getenv("NEWSRANK_DB_PATH", ROOT / "data" / "newsrank.db"))
@@ -31,6 +42,7 @@ live_article_by_id: dict[str, tuple[float, dict]] = {}
 article_cache_lock = Lock()
 ARTICLE_CACHE_SECONDS = 2 * 60 * 60
 MAX_CACHED_ARTICLES = 30
+RELATED_COVERAGE_NOTE = "Related IDs compare title similarity among headlines in this response page. They are discovery hints; they do not verify accuracy or independent corroboration."
 latencies = deque(maxlen=2000)
 metrics_lock = Lock()
 FEED_SNAPSHOT_TTL_SECONDS = 30 * 60
@@ -145,19 +157,135 @@ def _mark_previously_exposed(articles: list[dict], profile_id: str, snapshot_sta
 
 def _stored_article(article: dict) -> dict:
     """Keep only headline metadata in local impression history; never store article bodies."""
-    allowed = ("id", "title", "category", "subcategory", "source_name", "provider_name", "url", "image_url", "published_at", "tone", "reason")
+    allowed = ("id", "title", "category", "subcategory", "source_name", "provider_name", "url", "image_url", "published_at", "tone", "reason", "related_ids")
     return {key: article[key] for key in allowed if key in article}
+
+
+def _normalize_mute_terms(values: list[str], *, max_terms: int = 20, max_length: int = 120) -> list[str]:
+    if len(values) > max_terms:
+        raise HTTPException(status_code=422, detail="Too many mute filters")
+    normalized = set()
+    for value in values:
+        term = " ".join(str(value).split()).casefold()
+        if not term:
+            continue
+        if len(term) > max_length:
+            raise HTTPException(status_code=422, detail="Mute filters are too long")
+        normalized.add(term)
+    return sorted(normalized)
+
+
+def _publisher_domain(value: str) -> str:
+    candidate = value.strip()
+    try:
+        parsed = urlsplit(candidate if "://" in candidate else f"https://{candidate}")
+    except ValueError:
+        return ""
+    host = (parsed.hostname or "").casefold().rstrip(".")
+    return host[4:] if host.startswith("www.") else host
+
+
+def _is_domain_mute(value: str) -> bool:
+    candidate = _publisher_domain(value)
+    return "." in candidate and bool(re.fullmatch(r"[a-z0-9.-]+", candidate))
+
+
+def _story_is_muted(article: dict, muted_publishers: list[str], muted_title_phrases: list[str]) -> bool:
+    title = " ".join(str(article.get("title") or "").split()).casefold()
+    if any(phrase in title for phrase in muted_title_phrases):
+        return True
+
+    publisher_names = {
+        " ".join(str(article.get(field) or "").split()).casefold()
+        for field in ("source_name", "byline")
+    }
+    publisher_names.discard("")
+    publisher_domains = {
+        domain for domain in (
+            _publisher_domain(str(article.get("source_url") or "")),
+            _publisher_domain(str(article.get("url") or "")),
+        ) if domain
+    }
+    for mute in muted_publishers:
+        if _is_domain_mute(mute):
+            domain = _publisher_domain(mute)
+            if any(host == domain or host.endswith(f".{domain}") for host in publisher_domains):
+                return True
+        elif mute in publisher_names:
+            return True
+    return False
+
+
+def _filter_muted_articles(
+    articles: list[dict], muted_publishers: list[str], muted_title_phrases: list[str]
+) -> tuple[list[dict], int]:
+    kept = []
+    muted_count = 0
+    for article in articles:
+        if _story_is_muted(article, muted_publishers, muted_title_phrases):
+            muted_count += 1
+        else:
+            kept.append(article)
+    return kept, muted_count
+
+
+def _category_key(article: dict) -> str:
+    return " ".join(str(article.get("category") or "Other").split()).casefold()
+
+
+def _apply_category_spread(articles: list[dict], mode: str) -> list[dict]:
+    """Reorder already-ranked stories without changing their model features or scores."""
+    ranked = list(articles)
+    if mode == "focused" or len(ranked) < 2:
+        return ranked
+
+    category_order: list[str] = []
+    queues: dict[str, list[dict]] = {}
+    for article in ranked:
+        key = _category_key(article)
+        if key not in queues:
+            queues[key] = []
+            category_order.append(key)
+        queues[key].append(article)
+
+    if mode == "broad":
+        first_positions = []
+        seen_categories = set()
+        for position, article in enumerate(ranked):
+            key = _category_key(article)
+            if key not in seen_categories:
+                seen_categories.add(key)
+                first_positions.append(position)
+        first_position_set = set(first_positions)
+        return ([ranked[position] for position in first_positions]
+                + [article for position, article in enumerate(ranked) if position not in first_position_set])
+    if mode != "balanced":
+        return ranked
+
+    spread = []
+    while any(queues[key] for key in category_order):
+        for key in category_order:
+            if queues[key]:
+                spread.append(queues[key].pop(0))
+    return spread
+
+
+def _attach_related_ids(articles: list[dict]) -> list[dict]:
+    matches = related_coverage(articles)
+    return [{**article, "related_ids": matches.get(str(article.get("id") or ""), [])} for article in articles]
 
 
 def initialize_db() -> None:
     with connect() as db:
         db.execute("CREATE TABLE IF NOT EXISTS profiles (id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL)")
         db.execute("CREATE TABLE IF NOT EXISTS clicks (id INTEGER PRIMARY KEY AUTOINCREMENT, profile_id TEXT NOT NULL, article_id TEXT NOT NULL, clicked_at TEXT NOT NULL, article_data TEXT, event_type TEXT NOT NULL DEFAULT 'legacy_preview')")
-        db.execute("CREATE TABLE IF NOT EXISTS impressions (id TEXT PRIMARY KEY, profile_id TEXT NOT NULL, created_at TEXT NOT NULL, source_mode TEXT NOT NULL, ranking_mode TEXT NOT NULL)")
+        db.execute("CREATE TABLE IF NOT EXISTS impressions (id TEXT PRIMARY KEY, profile_id TEXT NOT NULL, created_at TEXT NOT NULL, source_mode TEXT NOT NULL, ranking_mode TEXT NOT NULL, surface TEXT NOT NULL DEFAULT 'legacy')")
         db.execute("CREATE TABLE IF NOT EXISTS impression_items (impression_id TEXT NOT NULL, article_id TEXT NOT NULL, position INTEGER NOT NULL, article_data TEXT NOT NULL, publisher_link_available INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (impression_id, article_id), FOREIGN KEY (impression_id) REFERENCES impressions(id) ON DELETE CASCADE)")
         db.execute("CREATE TABLE IF NOT EXISTS events (event_id TEXT PRIMARY KEY, impression_id TEXT NOT NULL, profile_id TEXT NOT NULL, article_id TEXT NOT NULL, event_type TEXT NOT NULL CHECK (event_type IN ('preview_open', 'publisher_click')), created_at TEXT NOT NULL, article_data TEXT NOT NULL, FOREIGN KEY (impression_id, article_id) REFERENCES impression_items(impression_id, article_id) ON DELETE CASCADE)")
+        db.execute("CREATE TABLE IF NOT EXISTS feedback_events (event_id TEXT PRIMARY KEY, impression_id TEXT NOT NULL, profile_id TEXT NOT NULL, article_id TEXT NOT NULL, event_type TEXT NOT NULL CHECK (event_type IN ('save', 'unsave', 'hide', 'unhide')), created_at TEXT NOT NULL, FOREIGN KEY (impression_id, article_id) REFERENCES impression_items(impression_id, article_id) ON DELETE CASCADE)")
         db.execute("CREATE TABLE IF NOT EXISTS exposures (impression_id TEXT NOT NULL, article_id TEXT NOT NULL, event_id TEXT NOT NULL UNIQUE, profile_id TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY (impression_id, article_id), FOREIGN KEY (impression_id, article_id) REFERENCES impression_items(impression_id, article_id) ON DELETE CASCADE)")
         db.execute("CREATE INDEX IF NOT EXISTS events_profile_time ON events(profile_id, created_at)")
+        db.execute("CREATE INDEX IF NOT EXISTS feedback_profile_time ON feedback_events(profile_id, created_at)")
         db.execute("CREATE INDEX IF NOT EXISTS exposures_profile_story_time ON exposures(profile_id, article_id, created_at)")
         db.execute("CREATE TABLE IF NOT EXISTS app_state (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
         click_columns = {row[1] for row in db.execute("PRAGMA table_info(clicks)")}
@@ -168,6 +296,9 @@ def initialize_db() -> None:
         impression_item_columns = {row[1] for row in db.execute("PRAGMA table_info(impression_items)")}
         if "publisher_link_available" not in impression_item_columns:
             db.execute("ALTER TABLE impression_items ADD COLUMN publisher_link_available INTEGER NOT NULL DEFAULT 0")
+        impression_columns = {row[1] for row in db.execute("PRAGMA table_info(impressions)")}
+        if "surface" not in impression_columns:
+            db.execute("ALTER TABLE impressions ADD COLUMN surface TEXT NOT NULL DEFAULT 'legacy'")
         profiles = [
             ("technology", "Technology reader", "Starts with technology headlines; story interactions shape the feed"),
             ("sports", "Sports reader", "Starts with sports headlines; story interactions shape the feed"),
@@ -213,12 +344,20 @@ class ClickRequest(BaseModel):
     profile_id: str
 
 
+class SearchRequest(BaseModel):
+    query: str = Field(min_length=1, max_length=160)
+    profile_id: str = Field(default="new", min_length=1, max_length=50)
+    country: str = Field(default="", max_length=2)
+    timespan: Literal["24h", "7d"] = "24h"
+    refresh: bool = False
+
+
 class EventRequest(BaseModel):
     event_id: UUID
     impression_id: UUID
     profile_id: str
     article_id: str
-    event_type: Literal["preview_open", "publisher_click"]
+    event_type: Literal["preview_open", "publisher_click", "save", "unsave", "hide", "unhide"]
 
 
 class ExposureRequest(BaseModel):
@@ -259,10 +398,17 @@ def feed(
     hidden_ids: str = "",
     cursor: str = "",
     country: str = "",
+    muted_publishers: Annotated[list[str], Query()] = [],
+    muted_title_phrases: Annotated[list[str], Query()] = [],
+    category_spread: Annotated[str, Query(pattern="^(focused|balanced|broad)$")] = "focused",
 ):
     country = country.upper()
+    if tab == "trending":
+        category_spread = "focused"
     if country and country not in COUNTRIES:
         raise HTTPException(status_code=400, detail="Unsupported country selection")
+    muted_publishers = _normalize_mute_terms(muted_publishers)
+    muted_title_phrases = _normalize_mute_terms(muted_title_phrases)
     with connect() as db:
         profile = db.execute("SELECT id FROM profiles WHERE id=?", (profile_id,)).fetchone()
         if profile is None:
@@ -285,7 +431,11 @@ def feed(
             raise HTTPException(status_code=400, detail="Invalid feed cursor") from error
         snapshot = _get_feed_snapshot(snapshot_id, profile_id)
         metadata = snapshot["metadata"]
-        if (metadata["tab"], metadata["category"], metadata.get("country", "")) != (tab, category, country):
+        if (
+            metadata["tab"], metadata["category"], metadata.get("country", ""),
+            metadata.get("muted_publishers", []), metadata.get("muted_title_phrases", []),
+            metadata.get("category_spread", "focused"),
+        ) != (tab, category, country, muted_publishers, muted_title_phrases, category_spread):
             raise HTTPException(status_code=400, detail="Feed filters changed; refresh to start a new feed.")
         selected_topics = metadata["preferred_topics"]
         with snapshot["page_lock"]:
@@ -299,13 +449,17 @@ def feed(
                 except Exception as error:
                     raise HTTPException(status_code=502, detail="The news provider could not load another page. Try again.") from error
                 known_ids = {article["id"] for article in snapshot["articles"]}
+                more_articles, muted_count = _filter_muted_articles(
+                    more_articles, metadata["muted_publishers"], metadata["muted_title_phrases"]
+                )
+                metadata["muted_story_count"] += muted_count
                 more_articles = _mark_previously_exposed(more_articles, profile_id, snapshot["snapshot_started_at"])
                 new_articles = [article for article in more_articles if article["id"] not in known_ids]
                 if new_articles:
                     if snapshot["is_live"]:
                         _remember_live_articles(new_articles)
                     context = snapshot["ranking_context"]
-                    snapshot["articles"].extend(rank_articles(
+                    ranked_new_articles = rank_articles(
                         new_articles,
                         context["history"],
                         len(new_articles),
@@ -314,7 +468,9 @@ def feed(
                         preserve_source_order=context["preserve_source_order"],
                         use_ranker=context["use_ranker"],
                         preferred_categories=context["preferred_categories"],
-                    ))
+                    )
+                    ranked_new_articles = _apply_category_spread(ranked_new_articles, metadata["category_spread"])
+                    snapshot["articles"].extend(ranked_new_articles)
                 next_provider_page = provider_page + 1
                 snapshot["next_gnews_page"] = next_provider_page if provider_has_more and can_fetch_gnews_page(next_provider_page) else 0
             stories, next_cursor, has_more = _feed_snapshot_page(
@@ -365,10 +521,11 @@ def feed(
                 source_message = "Showing original sample stories. GDELT is enabled by default; add news provider keys or RSS feed URLs to your local .env for more sources."
 
         snapshot_started_at = datetime.now(timezone.utc).isoformat()
+        gnews_first_page_count = sum(item.get("provider_name") == "GNews" for item in candidates)
+        candidates, muted_story_count = _filter_muted_articles(candidates, muted_publishers, muted_title_phrases)
         candidates = _mark_previously_exposed(candidates, profile_id, snapshot_started_at)
         allowed_topics = {"world", "business", "technology", "science", "health", "sports", "entertainment"}
         selected_topics = {topic.strip().lower() for topic in preferred_topics.split(",") if topic.strip().lower() in allowed_topics}
-        gnews_first_page_count = sum(item.get("provider_name") == "GNews" for item in candidates)
         candidate_count = len(candidates)
         candidates = [item for item in candidates if item.get("id") not in excluded_ids]
         excluded_story_count = candidate_count - len(candidates)
@@ -406,6 +563,7 @@ def feed(
             use_ranker=not is_live,
             preferred_categories=selected_topics,
         )
+        ranked_stories = _apply_category_spread(ranked_stories, category_spread)
         model_status = get_ranker_status() if should_use_ranker else None
         if is_live and selected_topics and not history:
             ranking_mode = "topic_preference"
@@ -430,6 +588,7 @@ def feed(
         fallback = not history or tab == "trending"
         metadata = {
             "profile_id": profile_id,
+            "surface": "headlines" if tab == "trending" else "for_you",
             "tab": tab,
             "category": category,
             "history_count": history_count,
@@ -443,6 +602,11 @@ def feed(
             "preferred_topics": sorted(selected_topics),
             "topic_preference_boost": TOPIC_PREFERENCE_BOOST if selected_topics else 0.0,
             "excluded_story_count": excluded_story_count,
+            "muted_publishers": muted_publishers,
+            "muted_title_phrases": muted_title_phrases,
+            "muted_story_count": muted_story_count,
+            "category_spread": category_spread,
+            "related_coverage_note": RELATED_COVERAGE_NOTE,
             "country": country,
         }
         next_gnews_page = 2 if gnews_first_page_count >= 10 and can_fetch_gnews_page(2) else 0
@@ -464,12 +628,13 @@ def feed(
         snapshot = feed_snapshots[snapshot_id][1]
         stories, next_cursor, has_more = _feed_snapshot_page(snapshot_id, snapshot, 0, limit, excluded_ids, next_gnews_page)
 
+    stories = _attach_related_ids(stories)
     metadata = snapshot["metadata"]
     impression_id = str(uuid4())
     created_at = datetime.now(timezone.utc).isoformat()
     with connect() as db:
-        db.execute("INSERT INTO impressions(id, profile_id, created_at, source_mode, ranking_mode) VALUES (?, ?, ?, ?, ?)",
-                   (impression_id, profile_id, created_at, metadata["source_mode"], metadata["ranking_mode"]))
+        db.execute("INSERT INTO impressions(id, profile_id, created_at, source_mode, ranking_mode, surface) VALUES (?, ?, ?, ?, ?, ?)",
+                   (impression_id, profile_id, created_at, metadata["source_mode"], metadata["ranking_mode"], metadata["surface"]))
         db.executemany(
             "INSERT INTO impression_items(impression_id, article_id, position, article_data, publisher_link_available) VALUES (?, ?, ?, ?, ?)",
             [(impression_id, item["id"], position,
@@ -487,15 +652,118 @@ def feed(
     }
 
 
+@app.post("/api/search")
+def search(payload: SearchRequest):
+    try:
+        query = normalize_search_query(payload.query)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail="Enter a search query containing words.") from error
+    country = payload.country.upper()
+    if country and country not in COUNTRIES:
+        raise HTTPException(status_code=400, detail="Unsupported country selection")
+
+    with connect() as db:
+        profile = db.execute("SELECT id FROM profiles WHERE id=?", (payload.profile_id,)).fetchone()
+    if profile is None:
+        raise HTTPException(status_code=404, detail="Profile not found")
+
+    try:
+        articles, state = fetch_search_headlines(
+            query,
+            country=country,
+            timespan=payload.timespan,
+            force_refresh=payload.refresh,
+        )
+    except Exception as error:
+        # Keep provider details and user search text out of API errors.
+        raise HTTPException(status_code=502, detail="News search is temporarily unavailable.") from error
+    articles = _attach_related_ids(articles)
+
+    source_mode = "live_cached" if state == "stale" else state
+    if source_mode == "live_cached":
+        source_message = "GDELT is temporarily unavailable; showing cached search headlines."
+    elif source_mode == "unavailable":
+        source_message = "GDELT is temporarily unavailable. Try again later."
+    elif not articles:
+        source_message = "No matching headlines were found for this time range."
+    else:
+        source_message = "Search results from GDELT. Dates shown are first-seen timestamps."
+
+    impression_id = str(uuid4())
+    created_at = datetime.now(timezone.utc).isoformat()
+    with connect() as db:
+        db.execute(
+            "INSERT INTO impressions(id, profile_id, created_at, source_mode, ranking_mode, surface) VALUES (?, ?, ?, ?, ?, ?)",
+            (impression_id, payload.profile_id, created_at, source_mode, "gdelt_search", "search"),
+        )
+        db.executemany(
+            "INSERT INTO impression_items(impression_id, article_id, position, article_data, publisher_link_available) VALUES (?, ?, ?, ?, ?)",
+            [(impression_id, item["id"], position, json.dumps(_stored_article(item)), int(bool(item.get("url"))))
+             for position, item in enumerate(articles, start=1)],
+        )
+
+    return {
+        "impression_id": impression_id,
+        "served_at": created_at,
+        "profile_id": payload.profile_id,
+        "surface": "search",
+        "source_mode": source_mode,
+        "source_message": source_message,
+        "related_coverage_note": RELATED_COVERAGE_NOTE,
+        "country": country,
+        "timespan": payload.timespan,
+        "articles": articles,
+    }
+
+
 @app.post("/api/events")
 def record_event(payload: EventRequest):
     event_id, impression_id = str(payload.event_id), str(payload.impression_id)
+    feedback_types = {"save", "unsave", "hide", "unhide"}
     with connect() as db:
+        if payload.event_type in feedback_types:
+            item = db.execute(
+                "SELECT 1 FROM impression_items ii JOIN impressions i ON i.id=ii.impression_id WHERE ii.impression_id=? AND ii.article_id=? AND i.profile_id=?",
+                (impression_id, payload.article_id, payload.profile_id),
+            ).fetchone()
+            if not item:
+                raise HTTPException(status_code=404, detail="Article is not part of this profile's impression")
+
+            previous = db.execute(
+                "SELECT impression_id, profile_id, article_id, event_type FROM feedback_events WHERE event_id=?",
+                (event_id,),
+            ).fetchone()
+            if previous:
+                if (previous["impression_id"], previous["profile_id"], previous["article_id"], previous["event_type"]) != (impression_id, payload.profile_id, payload.article_id, payload.event_type):
+                    raise HTTPException(status_code=409, detail="Event ID was already used for a different interaction")
+                return {"ok": True, "duplicate": True, "event_id": event_id, "event_type": payload.event_type}
+
+            previous_action = db.execute("SELECT 1 FROM events WHERE event_id=?", (event_id,)).fetchone()
+            if previous_action:
+                raise HTTPException(status_code=409, detail="Event ID was already used for a different interaction")
+
+            inserted = db.execute(
+                "INSERT OR IGNORE INTO feedback_events(event_id, impression_id, profile_id, article_id, event_type, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (event_id, impression_id, payload.profile_id, payload.article_id, payload.event_type,
+                 datetime.now(timezone.utc).isoformat()),
+            )
+            if inserted.rowcount == 0:
+                previous = db.execute(
+                    "SELECT impression_id, profile_id, article_id, event_type FROM feedback_events WHERE event_id=?",
+                    (event_id,),
+                ).fetchone()
+                if previous and (previous["impression_id"], previous["profile_id"], previous["article_id"], previous["event_type"]) == (impression_id, payload.profile_id, payload.article_id, payload.event_type):
+                    return {"ok": True, "duplicate": True, "event_id": event_id, "event_type": payload.event_type}
+                raise HTTPException(status_code=409, detail="Event ID was already used for a different interaction")
+            return {"ok": True, "duplicate": False, "event_id": event_id, "event_type": payload.event_type}
+
         previous = db.execute("SELECT impression_id, profile_id, article_id, event_type FROM events WHERE event_id=?", (event_id,)).fetchone()
         if previous:
             if (previous["impression_id"], previous["profile_id"], previous["article_id"], previous["event_type"]) != (impression_id, payload.profile_id, payload.article_id, payload.event_type):
                 raise HTTPException(status_code=409, detail="Event ID was already used for a different interaction")
             return {"ok": True, "duplicate": True, "event_id": event_id}
+        if db.execute("SELECT 1 FROM feedback_events WHERE event_id=?", (event_id,)).fetchone():
+            raise HTTPException(status_code=409, detail="Event ID was already used for a different interaction")
         item = db.execute(
             "SELECT ii.article_data, ii.publisher_link_available FROM impression_items ii JOIN impressions i ON i.id=ii.impression_id WHERE ii.impression_id=? AND ii.article_id=? AND i.profile_id=?",
             (impression_id, payload.article_id, payload.profile_id),
@@ -591,9 +859,10 @@ def clear_interaction_history(profile_id: str = Query(...)):
         if db.execute("SELECT 1 FROM profiles WHERE id=?", (profile_id,)).fetchone() is None:
             raise HTTPException(status_code=404, detail="Profile not found")
         deleted_events = db.execute("DELETE FROM events WHERE profile_id=?", (profile_id,)).rowcount
+        deleted_feedback = db.execute("DELETE FROM feedback_events WHERE profile_id=?", (profile_id,)).rowcount
         deleted_legacy = db.execute("DELETE FROM clicks WHERE profile_id=?", (profile_id,)).rowcount
         deleted_exposures = db.execute("DELETE FROM exposures WHERE profile_id=?", (profile_id,)).rowcount
-    return {"ok": True, "deleted": deleted_events + deleted_legacy + deleted_exposures}
+    return {"ok": True, "deleted": deleted_events + deleted_feedback + deleted_legacy + deleted_exposures}
 
 
 @app.post("/api/articles/{article_id}/click")
@@ -638,6 +907,9 @@ def engagement_metrics():
         exposures = db.execute("SELECT COUNT(*) FROM exposures").fetchone()[0]
         previewed = db.execute("SELECT COUNT(*) FROM impression_items ii WHERE EXISTS(SELECT 1 FROM events ev WHERE ev.impression_id=ii.impression_id AND ev.article_id=ii.article_id AND ev.event_type='preview_open')").fetchone()[0]
         publisher_clicked = db.execute("SELECT COUNT(*) FROM impression_items ii WHERE EXISTS(SELECT 1 FROM events ev WHERE ev.impression_id=ii.impression_id AND ev.article_id=ii.article_id AND ev.event_type='publisher_click')").fetchone()[0]
+        feedback_action_counts = {"save": 0, "unsave": 0, "hide": 0, "unhide": 0}
+        for row in db.execute("SELECT event_type, COUNT(*) AS action_count FROM feedback_events GROUP BY event_type"):
+            feedback_action_counts[row["event_type"]] = row["action_count"]
         positions = db.execute(
             """SELECT ii.position, COUNT(*) AS served,
                 SUM(EXISTS(SELECT 1 FROM exposures ex WHERE ex.impression_id=ii.impression_id AND ex.article_id=ii.article_id)) AS exposed,
@@ -650,9 +922,10 @@ def engagement_metrics():
         "viewport_exposures": exposures,
         "previewed_items": previewed,
         "publisher_clicked_items": publisher_clicked,
+        "feedback_action_counts": feedback_action_counts,
         "exposure_rate": exposures / served if served else None,
         "position_funnel": [dict(row) for row in positions],
-        "note": "An exposure means at least half of a story card was visible for one second; it does not mean the story was read.",
+        "note": "An exposure means at least half of a story card was visible for one second; it does not mean the story was read. Feedback action counts are recorded signals, not current saved/hidden totals, reading events, or ranking inputs.",
     }
 
 

@@ -134,7 +134,7 @@ def rank_articles(
 
 def _reason(features: list[float], article: dict, live: bool = False) -> str:
     if features[2] >= 0.3:
-        return f"Because you read {article['category'].lower()} stories"
+        return f"Based on earlier interactions with {article['category'].lower()} stories in this profile"
     if features[1] > 0.02:
-        return "Close to stories you read"
+        return "Similar to stories in this profile’s local history"
     return "From provider top headlines" if live else "Demo catalog popularity"

@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test'
+import { readFile } from 'node:fs/promises'
 
 const smokeFeed = {
   impression_id: 'playwright-impression',
@@ -31,6 +32,8 @@ async function stubApi(page: Page, withMore = false, withExposureFlags = false, 
   const exposureImpressions: string[] = []
   const cursorImpressions: string[] = []
   const eventImpressions: string[] = []
+  const feedbackEvents: string[] = []
+  const searchRequests: { url: URL; body: Record<string, unknown> }[] = []
   await page.route('http://127.0.0.1:8001/api/**', async (route) => {
     const { pathname } = new URL(route.request().url())
     const requestUrl = new URL(route.request().url())
@@ -54,6 +57,20 @@ async function stubApi(page: Page, withMore = false, withExposureFlags = false, 
           body = { ...smokeFeed, country, impression_id: impressionId, articles: articles.map((article) => ({ ...article, impression_id: impressionId })), has_more: withMore, next_cursor: withMore ? 'snapshot:20' : null }
         }
         break
+      case '/api/search': {
+        const requestBody = route.request().postDataJSON() as Record<string, unknown>
+        searchRequests.push({ url: requestUrl, body: requestBody })
+        body = {
+          impression_id: 'playwright-search-impression', profile_id: requestBody.profile_id,
+          surface: 'search', source_mode: 'live', source_message: 'Search results from GDELT.',
+          country: requestBody.country || undefined, timespan: requestBody.timespan,
+          articles: [
+            { ...smokeFeed.articles[0], id: 'search-story-1', title: `Search: ${requestBody.query}`, source_name: 'Example News', provider_name: 'GDELT', url: 'https://example.com/news', related_ids: ['search-story-2'] },
+            { ...smokeFeed.articles[0], id: 'search-story-2', title: 'A related report on the same issue', source_name: 'World Ledger', provider_name: 'GDELT', url: 'https://worldledger.example/report' },
+          ],
+        }
+        break
+      }
       case '/api/profiles':
         body = [{ id: 'technology', name: 'Technology reader', description: 'Demo profile', history_count: 0 }]
         break
@@ -96,7 +113,7 @@ async function stubApi(page: Page, withMore = false, withExposureFlags = false, 
         body = { providers: [], recent_checks: [], history_scope: 'Test stub.' }
         break
       case '/api/engagement':
-        body = { served_items: 1, viewport_exposures: exposureCount, previewed_items: 0, publisher_clicked_items: 0, exposure_rate: 0, note: 'Test stub.', position_funnel: [] }
+        body = { served_items: 1, viewport_exposures: exposureCount, previewed_items: 0, publisher_clicked_items: 0, feedback_action_counts: { save: 1, unsave: 0, hide: 1, unhide: 0 }, exposure_rate: 0, note: 'Test stub.', position_funnel: [] }
         break
       case '/api/exposures':
         exposureCount += route.request().method() === 'POST' ? 1 : 0
@@ -104,7 +121,11 @@ async function stubApi(page: Page, withMore = false, withExposureFlags = false, 
         body = { ok: true, duplicate: exposureCount > 1 }
         break
       case '/api/events':
-        if (route.request().method() === 'POST') eventImpressions.push(route.request().postDataJSON().impression_id)
+        if (route.request().method() === 'POST') {
+          const event = route.request().postDataJSON()
+          eventImpressions.push(event.impression_id)
+          if (!['preview_open', 'publisher_click'].includes(event.event_type)) feedbackEvents.push(event.event_type)
+        }
         body = { ok: true, duplicate: false }
         break
       default:
@@ -118,7 +139,7 @@ async function stubApi(page: Page, withMore = false, withExposureFlags = false, 
       body: JSON.stringify(body),
     })
   })
-  return { exposureCount: () => exposureCount, feedRequests, exposureImpressions, cursorImpressions, eventImpressions }
+  return { exposureCount: () => exposureCount, feedRequests, exposureImpressions, cursorImpressions, eventImpressions, feedbackEvents, searchRequests }
 }
 
 test('loads the Reader, opens Model Studio, and returns to the Reader', async ({ page }) => {
@@ -130,6 +151,7 @@ test('loads the Reader, opens Model Studio, and returns to the Reader', async ({
 
   await page.getByRole('banner').getByRole('button', { name: 'Model Studio' }).click()
   await expect(page.getByRole('heading', { name: 'Model overview' })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'Save and hide feedback actions' })).toBeVisible()
 
   await page.getByRole('button', { name: 'Reader', exact: true }).click()
   await expect(page.getByRole('heading', { name: 'Good reading starts here.' })).toBeVisible()
@@ -224,8 +246,11 @@ test('sends local topic preferences and hidden stories with feed requests', asyn
 
   await page.getByRole('button', { name: 'Back to my feed' }).click()
   await page.getByRole('button', { name: 'Read preview' }).click()
+  await page.locator('dialog').getByRole('button', { name: 'Save story' }).click()
+  await expect.poll(() => tracking.feedbackEvents).toContain('save')
   await page.getByRole('button', { name: 'Hide from feed' }).click()
   await expect.poll(() => tracking.feedRequests.at(-1)?.searchParams.get('hidden_ids')).toBe('playwright-story-1')
+  await expect.poll(() => tracking.feedbackEvents).toContain('hide')
 })
 
 test('country selector requests country-focused headlines and shows the active country', async ({ page }) => {
@@ -236,4 +261,62 @@ test('country selector requests country-focused headlines and shows the active c
 
   await expect.poll(() => tracking.feedRequests.some((url) => url.searchParams.get('country') === 'BD')).toBe(true)
   await expect(page.getByText('Country focus · Bangladesh')).toBeVisible()
+})
+
+test('search uses a POST body and saved searches reopen from My library', async ({ page }) => {
+  const tracking = await stubApi(page)
+  await page.goto('/')
+  await page.getByRole('navigation', { name: 'Reader navigation' }).getByRole('button', { name: 'Search' }).click()
+  await page.getByLabel('Search query').fill('climate policy')
+  await page.getByLabel('Search time range').selectOption('7d')
+  await page.locator('form.news-search').getByRole('button', { name: 'Search' }).click()
+
+  await expect(page.getByRole('button', { name: 'Read preview: Search: climate policy' })).toBeVisible()
+  await expect(page.getByText('Potentially related coverage', { exact: true })).toBeVisible()
+  expect(tracking.searchRequests).toHaveLength(1)
+  expect(tracking.searchRequests[0].url.search).toBe('')
+  expect(tracking.searchRequests[0].body).toMatchObject({ query: 'climate policy', timespan: '7d', profile_id: 'technology' })
+  await page.getByRole('button', { name: 'Refresh results' }).click()
+  await expect.poll(() => tracking.searchRequests).toHaveLength(2)
+  await expect(page.getByRole('button', { name: 'Read preview: Search: climate policy' })).toBeVisible()
+  expect(tracking.searchRequests[1].body.refresh).toBe(true)
+
+  await page.getByRole('button', { name: 'Save search' }).click()
+  await page.getByRole('button', { name: 'My library' }).click()
+  await page.getByRole('button', { name: /Following/ }).click()
+  await expect(page.getByRole('button', { name: /climate policy/ })).toBeVisible()
+  await page.getByRole('button', { name: /climate policy/ }).click()
+  await expect(page.getByRole('button', { name: 'Read preview: Search: climate policy' })).toBeVisible()
+  expect(tracking.searchRequests).toHaveLength(3)
+})
+
+test('publisher mutes and topic spread are sent with feed requests', async ({ page }) => {
+  const tracking = await stubApi(page)
+  await page.goto('/')
+  await page.getByRole('button', { name: 'Reading preferences' }).click()
+  await page.getByLabel('Muted publisher names or domains').fill('example.com')
+  await page.getByLabel('Topic spread').selectOption('broad')
+
+  await expect.poll(() => tracking.feedRequests.some((url) => url.searchParams.get('muted_publishers') === 'example.com' && url.searchParams.get('category_spread') === 'broad')).toBe(true)
+  expect(tracking.feedRequests.at(-1)?.searchParams.get('muted_publishers')).toBe('example.com')
+  expect(tracking.feedRequests.at(-1)?.searchParams.get('category_spread')).toBe('broad')
+})
+
+test('Reader backup exports only browser-local profile data', async ({ page }) => {
+  await page.addInitScript(() => {
+    localStorage.setItem('newsrank.saved.v1', JSON.stringify({ technology: [{ id: 'saved-1', category: 'world', title: 'Saved locally' }] }))
+    localStorage.setItem('newsrank.hidden.v1', JSON.stringify({ technology: ['hidden-1'] }))
+  })
+  await stubApi(page)
+  await page.goto('/')
+  await page.getByRole('button', { name: 'Reading preferences' }).click()
+  const downloadPromise = page.waitForEvent('download')
+  await page.getByRole('button', { name: 'Export JSON' }).click()
+  const download = await downloadPromise
+  expect(download.suggestedFilename()).toBe('newsrank-reader-technology.json')
+  const path = await download.path()
+  expect(path).toBeTruthy()
+  const exported = JSON.parse(await readFile(path!, 'utf8'))
+  expect(exported).toMatchObject({ format: 'newsrank-reader-data', version: 1, data: { saved: [{ id: 'saved-1' }], hidden: ['hidden-1'] } })
+  expect(exported.data).not.toHaveProperty('history')
 })
