@@ -64,7 +64,7 @@ async function stubApi(page: Page, withMore = false, withExposureFlags = false, 
         const searchImpressionId = `playwright-search-impression-${searchRequests.length}`
         body = {
           impression_id: searchImpressionId, profile_id: requestBody.profile_id,
-          surface: 'search', source_mode: 'live', source_message: 'Search results from GDELT.',
+          surface: 'search', source_mode: 'live', source_provider: 'GDELT', source_message: 'Search results from GDELT.',
           country: requestBody.country || undefined, timespan: requestBody.timespan,
           articles: [
             { ...smokeFeed.articles[0], id: 'search-story-1', impression_id: searchImpressionId, title: `Search: ${requestBody.query}`, source_name: 'Example News', provider_name: 'GDELT', url: 'https://example.com/news', related_ids: ['search-story-2'] },
@@ -288,6 +288,10 @@ test('search uses a POST body and saved searches reopen from My library', async 
 
   await expect(page.getByRole('button', { name: 'Read preview: Search: climate policy' })).toBeVisible()
   await expect(page.getByText('Potentially related coverage', { exact: true })).toBeVisible()
+  await page.getByRole('button', { name: 'Read preview: Search: climate policy' }).click()
+  await expect(page.getByRole('region', { name: 'Potentially related coverage timeline' })).toBeVisible()
+  await expect(page.getByRole('region', { name: 'Potentially related coverage timeline' }).getByText('A related report on the same issue', { exact: true })).toBeVisible()
+  await page.getByRole('button', { name: 'Close preview' }).click()
   await page.getByTestId('story-card').first().scrollIntoViewIfNeeded()
   await expect.poll(() => tracking.searchExposureImpressions.length).toBeGreaterThan(0)
   expect(tracking.searchRequests).toHaveLength(1)
@@ -305,6 +309,29 @@ test('search uses a POST body and saved searches reopen from My library', async 
   await page.getByRole('button', { name: /climate policy/ }).click()
   await expect(page.getByRole('button', { name: 'Read preview: Search: climate policy' })).toBeVisible()
   expect(tracking.searchRequests).toHaveLength(3)
+
+  const eventCountBeforeReview = tracking.eventImpressions.length
+  await page.getByRole('button', { name: 'Review results' }).click()
+  await expect(page.getByRole('heading', { name: 'Evaluation & review' })).toBeVisible()
+  const review = page.getByTestId('manual-review-workspace')
+  await expect(review.getByText('climate policy', { exact: true })).toBeVisible()
+  await review.getByRole('group', { name: 'Relevance for result 1' }).getByRole('button', { name: '2 · Direct' }).click()
+  await review.getByRole('group', { name: 'Relevance for result 2' }).getByRole('button', { name: '1 · Partial' }).click()
+  await expect(review.getByText('Complete Search queries')).toBeVisible()
+  await expect(review.getByText('20.0%', { exact: true })).toBeVisible()
+  await review.getByRole('group', { name: 'Same event judgment' }).getByRole('button', { name: 'Same event' }).click()
+  await expect(review.getByText('100.0%', { exact: true })).toBeVisible()
+  expect(tracking.eventImpressions).toHaveLength(eventCountBeforeReview)
+
+  const downloadPromise = page.waitForEvent('download')
+  await review.getByRole('button', { name: 'Export review data' }).click()
+  const download = await downloadPromise
+  expect(download.suggestedFilename()).toBe('newsrank-manual-review.json')
+
+  await page.reload()
+  await page.getByRole('banner').getByRole('button', { name: 'Model Studio' }).click()
+  await page.getByRole('navigation', { name: 'Model Studio navigation' }).getByRole('button', { name: 'Evaluations' }).click()
+  await expect(page.getByTestId('manual-review-workspace').getByRole('group', { name: 'Relevance for result 1' }).getByRole('button', { name: '2 · Direct' })).toHaveAttribute('aria-pressed', 'true')
 })
 
 test('publisher mutes and topic spread are sent with feed requests', async ({ page }) => {

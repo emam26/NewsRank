@@ -11,7 +11,7 @@ import time
 import xml.etree.ElementTree as ET
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from statistics import median
 from threading import Lock
@@ -29,10 +29,15 @@ SEARCH_MAX_QUERY_LENGTH = 160
 SEARCH_RESULT_LIMIT = 20
 SEARCH_CACHE_MAX_ENTRIES = 128
 SEARCH_TIMESPANS = {"24h", "7d"}
+GNEWS_SUPPORTED_COUNTRIES = {
+    "AR", "AU", "BD", "BR", "CA", "CN", "CO", "EG", "FR", "DE", "GR", "HK",
+    "IN", "ID", "IE", "IL", "IT", "JP", "MY", "MX", "NL", "NO", "PK", "PE",
+    "PH", "PT", "RO", "RU", "SG", "ES", "SE", "CH", "TW", "TR", "UA", "GB", "US",
+}
 _cache: dict[tuple[str, str], tuple[float, list[dict]]] = {}
 _retry_after: dict[tuple[str, str], float] = {}
 _cache_lock = Lock()
-_search_cache: dict[tuple[str, str, str], tuple[float, list[dict]]] = {}
+_search_cache: dict[tuple[str, str, str], tuple[float, list[dict], str]] = {}
 _search_retry_after: dict[tuple[str, str, str], float] = {}
 _search_cache_lock = Lock()
 _free_request_lock = Lock()
@@ -149,8 +154,8 @@ def fetch_search_headlines(
     country: str = "",
     timespan: str = "24h",
     force_refresh: bool = False,
-) -> tuple[list[dict], str]:
-    """Search GDELT and cache by normalized query, country, and time window."""
+) -> tuple[list[dict], str, str | None]:
+    """Search GDELT first, then configured search providers after provider errors."""
     normalized_query = normalize_search_query(query)
     country = country.upper()
     if country and country not in COUNTRIES:
@@ -162,26 +167,38 @@ def fetch_search_headlines(
     with _search_cache_lock:
         cached = _search_cache.get(cache_key)
         if cached and not force_refresh and now - cached[0] < CACHE_SECONDS:
-            return [dict(article) for article in cached[1]], "live"
+            return _filter_search_window(cached[1], timespan), "live", cached[2]
         if not force_refresh and _search_retry_after.get(cache_key, 0) > now:
             if cached and now - cached[0] < STALE_SECONDS:
-                return [dict(article) for article in cached[1]], "stale"
-            return [], "unavailable"
+                articles = _filter_search_window(cached[1], timespan, require_timestamp=True)
+                return articles, "stale" if articles else "unavailable", cached[2] if articles else None
+            return [], "unavailable", None
 
-    try:
-        articles = _request_gdelt_search(normalized_query, country=country, timespan=timespan)
-    except (OSError, ValueError, NewsSourceError):
-        articles = None
+    providers = [("GDELT", lambda: _request_gdelt_search(normalized_query, country=country, timespan=timespan))]
+    if API_KEY and (not country or country in GNEWS_SUPPORTED_COUNTRIES):
+        providers.append(("GNews", lambda: _request_gnews_search(normalized_query, country=country, timespan=timespan)))
+    if FREENEWSAPI_KEY and _supports_freenews_title_search(normalized_query):
+        providers.append(("FreeNewsApi.io", lambda: _request_freenews_search(normalized_query, country=country, timespan=timespan)))
 
-    if articles is not None:
+    for provider, fetch in providers:
+        started = time.perf_counter()
+        try:
+            articles = fetch()
+        except (OSError, ValueError, NewsSourceError) as error:
+            _record_search_check(provider, [], started, error=error)
+            continue
+
+        articles = _filter_search_window(articles, timespan)
+        _record_search_check(provider, articles, started)
         with _search_cache_lock:
-            _search_cache[cache_key] = (time.monotonic(), articles)
+            _search_cache[cache_key] = (time.monotonic(), articles, provider)
             _search_retry_after.pop(cache_key, None)
             while len(_search_cache) > SEARCH_CACHE_MAX_ENTRIES:
                 oldest = min(_search_cache, key=lambda key: _search_cache[key][0])
                 _search_cache.pop(oldest, None)
                 _search_retry_after.pop(oldest, None)
-        return [dict(article) for article in articles], "live"
+        # A valid empty response means this provider found no matching headlines.
+        return [dict(article) for article in articles], "live", provider
 
     with _search_cache_lock:
         _search_retry_after[cache_key] = time.monotonic() + ERROR_RETRY_SECONDS
@@ -190,8 +207,47 @@ def fetch_search_headlines(
             _search_retry_after.pop(oldest_retry, None)
         cached = _search_cache.get(cache_key)
         if cached and time.monotonic() - cached[0] < STALE_SECONDS:
-            return [dict(article) for article in cached[1]], "stale"
-    return [], "unavailable"
+            articles = _filter_search_window(cached[1], timespan, require_timestamp=True)
+            if articles:
+                return articles, "stale", cached[2]
+    return [], "unavailable", None
+
+
+def _filter_search_window(articles: list[dict], timespan: str, *, require_timestamp: bool = False) -> list[dict]:
+    now = datetime.now(timezone.utc)
+    cutoff = now - timedelta(hours=24 if timespan == "24h" else 24 * 7)
+    filtered = []
+    for article in articles:
+        raw_timestamp = str(article.get("published_at") or "").strip()
+        try:
+            timestamp = datetime.fromisoformat(raw_timestamp.replace("Z", "+00:00"))
+            if timestamp.tzinfo is None:
+                timestamp = timestamp.replace(tzinfo=timezone.utc)
+            timestamp = timestamp.astimezone(timezone.utc)
+        except (TypeError, ValueError, OverflowError):
+            if not require_timestamp:
+                filtered.append(dict(article))
+            continue
+        if cutoff <= timestamp <= now + timedelta(hours=1):
+            filtered.append(dict(article))
+    return filtered
+
+
+def _supports_freenews_title_search(query: str) -> bool:
+    tokens = re.findall(r"[a-z0-9]+", query.casefold())
+    return bool(tokens) and len(tokens) <= 5 and all(len(token) >= 3 for token in tokens)
+
+
+def _record_search_check(provider: str, articles: list[dict], started: float, *, error: Exception | None = None) -> None:
+    newest = max((str(item.get("published_at") or "") for item in articles), default=None) or None
+    with _status_lock:
+        _provider_history.appendleft({
+            "provider": provider, "category": "Search", "checked_at": datetime.now(timezone.utc).isoformat(),
+            "latency_ms": round((time.perf_counter() - started) * 1000, 2),
+            "status": "error" if error else "ok" if articles else "empty",
+            "error_type": type(error).__name__ if error else None,
+            "article_count": len(articles), "newest_story_at": newest,
+        })
 
 
 def can_fetch_gnews_page(page: int) -> bool:
@@ -527,13 +583,11 @@ class NewsSourceError(Exception):
     pass
 
 
-def _request_headlines(category: str, page: int = 1, country: str = "") -> list[dict]:
-    params = {"category": category, "lang": "en", "max": 10, "page": page, "apikey": API_KEY}
-    if country in COUNTRIES:
-        params["country"] = country.lower()
-    query = urlencode(params)
+def _request_gnews_json(endpoint: str, params: dict) -> dict:
+    request_params = {**params, "apikey": API_KEY}
+    query = urlencode(request_params)
     request = Request(
-        f"https://gnews.io/api/v4/top-headlines?{query}",
+        f"https://gnews.io/api/v4/{endpoint}?{query}",
         headers={"Accept": "application/json", "User-Agent": "NewsRank/0.1"},
     )
     global _gnews_last_request
@@ -548,16 +602,43 @@ def _request_headlines(category: str, page: int = 1, country: str = "") -> list[
             raise NewsSourceError("The news provider request failed") from error
         finally:
             _gnews_last_request = time.monotonic()
-
     if not isinstance(payload, dict) or not isinstance(payload.get("articles"), list):
-        raise NewsSourceError("The news provider returned an invalid response")
+        raise NewsSourceError("The news provider returned an invalid article list")
+    return payload
 
+
+def _request_headlines(category: str, page: int = 1, country: str = "") -> list[dict]:
+    params = {"category": category, "lang": "en", "max": 10, "page": page}
+    if country in COUNTRIES:
+        params["country"] = country.lower()
+    payload = _request_gnews_json("top-headlines", params)
     return _normalize_articles(payload["articles"], category)
 
 
-def _request_freenews(category: str, country: str = "") -> list[dict]:
+def _request_gnews_search(query: str, *, country: str = "", timespan: str = "24h") -> list[dict]:
+    if timespan not in SEARCH_TIMESPANS:
+        raise ValueError("Unsupported search time range")
+    params = {
+        "q": normalize_search_query(query), "lang": "en", "max": 10, "sortby": "relevance",
+        "in": "title,description", "nullable": "description,image",
+        "from": (datetime.now(timezone.utc) - timedelta(hours=24 if timespan == "24h" else 24 * 7)).isoformat(),
+    }
+    if country in GNEWS_SUPPORTED_COUNTRIES:
+        params["country"] = country.lower()
+    payload = _request_gnews_json("search", params)
+    return _normalize_articles(payload["articles"], "general")
+
+
+def _request_freenews(category: str, country: str = "", *, query: str | None = None, timespan: str = "24h") -> list[dict]:
     filters = {"language": "en", "order_by": "recent"}
-    if category != "general":
+    if query is not None:
+        if timespan not in SEARCH_TIMESPANS or not _supports_freenews_title_search(query):
+            raise ValueError("Search phrase is not supported by the title-only provider")
+        filters["in_title"] = normalize_search_query(query)
+        now = datetime.now(timezone.utc)
+        filters["published_after"] = (now - timedelta(hours=24 if timespan == "24h" else 24 * 7)).isoformat()
+        filters["published_before"] = now.isoformat()
+    elif category != "general":
         filters["topic"] = category
     if country in COUNTRIES:
         filters["country"] = country
@@ -599,6 +680,10 @@ def _request_freenews(category: str, country: str = "") -> list[dict]:
             "provider_name": "FreeNewsApi.io",
         })
     return result
+
+
+def _request_freenews_search(query: str, *, country: str = "", timespan: str = "24h") -> list[dict]:
+    return _request_freenews("general", country, query=query, timespan=timespan)
 
 
 def _freenews_request(path: str, params: dict[str, str]) -> dict:

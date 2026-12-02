@@ -668,7 +668,7 @@ def search(payload: SearchRequest):
         raise HTTPException(status_code=404, detail="Profile not found")
 
     try:
-        articles, state = fetch_search_headlines(
+        articles, state, provider = fetch_search_headlines(
             query,
             country=country,
             timespan=payload.timespan,
@@ -681,20 +681,26 @@ def search(payload: SearchRequest):
 
     source_mode = "live_cached" if state == "stale" else state
     if source_mode == "live_cached":
-        source_message = "GDELT is temporarily unavailable; showing cached search headlines."
+        source_message = f"Search sources are temporarily unavailable; showing cached headlines from {provider}."
     elif source_mode == "unavailable":
-        source_message = "GDELT is temporarily unavailable. Try again later."
+        source_message = "Connected search sources are temporarily unavailable. Try again later."
     elif not articles:
-        source_message = "No matching headlines were found for this time range."
-    else:
+        source_message = f"No matching headlines were found by {provider or 'the available news source'} in this time range."
+    elif provider == "GDELT":
         source_message = "Search results from GDELT. Dates shown are first-seen timestamps."
+    elif provider == "GNews":
+        source_message = "Search results from GNews. Its free plan can delay new stories by up to 12 hours. Dates are publisher-reported."
+    elif provider == "FreeNewsApi.io":
+        source_message = "Search results from FreeNewsApi.io, matched on titles only. Dates are publisher-reported."
+    else:
+        source_message = "Search results from a connected news source. Publisher dates are shown."
 
     impression_id = str(uuid4())
     created_at = datetime.now(timezone.utc).isoformat()
     with connect() as db:
         db.execute(
             "INSERT INTO impressions(id, profile_id, created_at, source_mode, ranking_mode, surface) VALUES (?, ?, ?, ?, ?, ?)",
-            (impression_id, payload.profile_id, created_at, source_mode, "gdelt_search", "search"),
+            (impression_id, payload.profile_id, created_at, source_mode, f"{(provider or 'search').lower().replace('.', '').replace(' ', '_')}_search", "search"),
         )
         db.executemany(
             "INSERT INTO impression_items(impression_id, article_id, position, article_data, publisher_link_available) VALUES (?, ?, ?, ?, ?)",
@@ -708,6 +714,7 @@ def search(payload: SearchRequest):
         "profile_id": payload.profile_id,
         "surface": "search",
         "source_mode": source_mode,
+        "source_provider": provider,
         "source_message": source_message,
         "related_coverage_note": RELATED_COVERAGE_NOTE,
         "country": country,

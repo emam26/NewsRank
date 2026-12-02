@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode, type RefObject } from 'react'
+import { useCallback, useEffect, useRef, useState, type Dispatch, type ReactNode, type RefObject, type SetStateAction } from 'react'
 import {
   Activity, ArrowDownRight, ArrowRight, BarChart3, BookOpen,
   Bookmark, ChevronRight, Clock3, Cpu, Database,
@@ -6,6 +6,11 @@ import {
   RefreshCw, Search, ShieldCheck, SlidersHorizontal, Sparkles, X,
 } from 'lucide-react'
 import { combineReaderData, parseReaderDataExport, serializeReaderData, type LocalReaderData } from './localReaderData'
+import {
+  createSearchReview, exportSearchReviews, loadSearchReviews, MAX_MANUAL_REVIEWS,
+  searchReviewSummary, updateSearchReviewPair, updateSearchReviewStory,
+  type EventLabel, type RelevanceLabel, type SearchReview,
+} from './manualEvaluation'
 
 const API = import.meta.env.VITE_API_URL || 'http://127.0.0.1:8001'
 const categories = ['all', 'world', 'business', 'technology', 'science', 'health', 'sports', 'entertainment'] as const
@@ -83,7 +88,7 @@ type Preferences = {
 }
 type SavedSearch = { id: string; query: string; country: string; timespan: '24h' | '7d'; saved_at?: string }
 type SearchResponse = Pick<Feed, 'impression_id' | 'profile_id' | 'source_mode' | 'source_message' | 'articles'> & {
-  surface?: 'search'; country?: string; timespan?: string; served_at?: string
+  surface?: 'search'; country?: string; timespan?: string; served_at?: string; source_provider?: string | null
 }
 type HistoryResponse = { entries: HistoryEntry[] }
 
@@ -145,6 +150,7 @@ export default function App() {
   const [preferencesByProfile, setPreferencesByProfile] = useState<Record<string, Preferences>>(() => readLocal('newsrank.preferences.v1', {}))
   const [savedSearchesByProfile, setSavedSearchesByProfile] = useState<Record<string, SavedSearch[]>>(() => readLocal('newsrank.searches.v1', {}))
   const [followedTopicsByProfile, setFollowedTopicsByProfile] = useState<Record<string, string[]>>(() => readLocal('newsrank.followed-topics.v1', {}))
+  const [manualReviews, setManualReviews] = useState<SearchReview[]>(() => loadSearchReviews())
   const [results, setResults] = useState<Results | null>(null)
   const [health, setHealth] = useState<Health | null>(null)
   const [metrics, setMetrics] = useState<Metrics | null>(null)
@@ -162,6 +168,7 @@ export default function App() {
   const [searchQuery, setSearchQuery] = useState('')
   const [searchTimespan, setSearchTimespan] = useState<'24h' | '7d'>('24h')
   const [searchResults, setSearchResults] = useState<SearchResponse | null>(null)
+  const [searchResultsQuery, setSearchResultsQuery] = useState('')
   const [searching, setSearching] = useState(false)
   const [searchError, setSearchError] = useState('')
   const [busy, setBusy] = useState(true)
@@ -303,6 +310,9 @@ export default function App() {
     localStorage.setItem('newsrank.followed-topics.v1', JSON.stringify(followedTopicsByProfile))
   }, [savedByProfile, hiddenByProfile, hiddenImpressionsByProfile, preferencesByProfile, savedSearchesByProfile, followedTopicsByProfile])
   useEffect(() => {
+    localStorage.setItem('newsrank.manual-reviews.v1', JSON.stringify(manualReviews.slice(0, MAX_MANUAL_REVIEWS)))
+  }, [manualReviews])
+  useEffect(() => {
     fetch(`${API}/api/profiles`).then((response) => response.json()).then(setProfiles).catch(() => setError('The NewsRank API is not responding.'))
     void refreshEvidence()
   }, [refreshEvidence])
@@ -332,7 +342,7 @@ export default function App() {
       setSearchError('Enter a search between 2 and 120 characters.')
       return
     }
-    setSearchQuery(normalizedQuery); setSearchTimespan(timespan); setSearching(true); setSearchError(''); setSearchResults(null)
+    setSearchQuery(normalizedQuery); setSearchTimespan(timespan); setSearching(true); setSearchError(''); setSearchResults(null); setSearchResultsQuery('')
     try {
       const response = await fetch(`${API}/api/search`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -341,6 +351,7 @@ export default function App() {
       })
       const body = await response.json()
       if (!response.ok) throw new Error(body.detail || 'News search is unavailable. Try again.')
+      setSearchResultsQuery(normalizedQuery)
       setSearchResults({ ...body, articles: (body.articles || []).map((story: Story) => ({ ...story, impression_id: story.impression_id || body.impression_id })) })
     } catch (searchFailure) {
       setSearchError(searchFailure instanceof Error ? searchFailure.message : 'News search is unavailable. Try again.')
@@ -443,12 +454,34 @@ export default function App() {
     } catch (failure) { setNotice(failure instanceof Error ? failure.message : 'Reader data could not be imported.') }
   }
 
+  function captureSearchForReview() {
+    if (!searchResults || !searchResultsQuery || !searchResults.articles.length) return
+    const review = createSearchReview(searchResultsQuery, searchResults)
+    setManualReviews((current) => [review, ...current].slice(0, MAX_MANUAL_REVIEWS))
+    setStudioPage('evaluations')
+    setWorkspace('studio')
+  }
+
+  function exportManualReviews() {
+    if (!manualReviews.length) return
+    const blob = new Blob([exportSearchReviews(manualReviews)], { type: 'application/json' })
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url; link.download = 'newsrank-manual-review.json'; link.click()
+    URL.revokeObjectURL(url)
+  }
+
+  function clearManualReviews() {
+    if (manualReviews.length && window.confirm('Delete all locally saved Search and related-coverage review snapshots?')) setManualReviews([])
+  }
+
   if (workspace === 'studio') return <ModelStudio
     page={studioPage} setPage={(page) => { setStudioPage(page); setStudioMenuOpen(false) }} menuOpen={studioMenuOpen}
     setMenuOpen={setStudioMenuOpen} onOpenReader={() => setWorkspace('reader')} onRefresh={() => { void refreshEvidence() }}
     onRefreshFeed={() => { void loadFeed({ forceRefresh: true }); void refreshEvidence() }} refreshing={refreshing} headingRef={headingRef}
     feed={feed} results={results} resultsStatus={resultsStatus} health={health} healthStatus={healthStatus}
     metrics={metrics} metricsStatus={metricsStatus} loadTest={loadTest} sourceHealth={sourceHealth} engagement={engagement}
+    manualReviews={manualReviews} setManualReviews={setManualReviews} onExportManualReviews={exportManualReviews} onClearManualReviews={clearManualReviews}
   />
 
   const pageTitle = readerPage === 'preferences' ? 'Reading preferences' : readerPage === 'search' ? 'Search news.' : readerPage === 'library' ? 'My library' : tab === 'headlines' ? 'Explore the headlines.' : 'Good reading starts here.'
@@ -502,21 +535,23 @@ export default function App() {
               : null}
           </div>}
         </> : readerPage === 'search' ? <>
-          <section className="reader-intro"><div><div className="eyebrow">SEARCH THE NEWS</div><h1 ref={headingRef} tabIndex={-1}>{pageTitle}</h1><p>Search recent publisher headlines from GDELT. Results are separate from your recommendation feed.</p></div></section>
+          <section className="reader-intro"><div><div className="eyebrow">SEARCH THE NEWS</div><h1 ref={headingRef} tabIndex={-1}>{pageTitle}</h1><p>Search recent publisher headlines. Results are separate from your recommendation feed.</p></div></section>
           <form className="news-search" onSubmit={(event) => { event.preventDefault(); void performSearch() }}>
             <label className="search-input"><Search size={19} /><span className="sr-only">Search query</span><input aria-label="Search query" value={searchQuery} onChange={(event) => setSearchQuery(event.target.value)} placeholder="Search topics, events, or phrases" maxLength={120} /></label>
             <label>Time range<select aria-label="Search time range" value={searchTimespan} onChange={(event) => setSearchTimespan(event.target.value as '24h' | '7d')}><option value="24h">Past 24 hours</option><option value="7d">Past 7 days</option></select></label>
             <label>Country<select aria-label="Search country" value={preferences.country || ''} onChange={(event) => updatePreferences({ country: event.target.value })}><option value="">Global</option>{countryOptions.map(([code, name]) => <option key={code} value={code}>{name}</option>)}</select></label>
             <button className="button primary" type="submit" disabled={searching || searchQuery.trim().length < 2}>{searching ? <LoaderCircle size={15} className="spin" /> : <Search size={15} />}{searching ? 'Searching…' : 'Search'}</button>
           </form>
-          <p className="search-privacy">Your query is sent to GDELT to retrieve headlines. NewsRank stores it only if you choose Save search, in this browser. Search results are not independently verified.</p>
+          <p className="search-privacy">Your query goes to GDELT first; if it errors, configured GNews or FreeNewsApi may also receive it. NewsRank stores it only when you save the search or explicitly capture a review, in this browser. Headlines are not independently verified.</p>
           {searchError && <StateCard title="Search unavailable" message={searchError} error />}
           {searchResults && <>
-            <div className="search-result-head"><div><span className="source-badge badge-live"><i />{sourceName(searchResults.source_mode)}</span><span className="source-detail">{searchResults.articles.length} results · {searchResults.timespan === '7d' ? 'Past 7 days' : 'Past 24 hours'}{searchResults.country ? ` · ${countryOptions.find(([code]) => code === searchResults.country)?.[1] || searchResults.country}` : ''}</span></div>
-            <button className="button secondary" onClick={() => void performSearch(searchQuery, searchResults.country || '', searchResults.timespan === '7d' ? '7d' : '24h', true)} disabled={searching}><RefreshCw size={15} className={searching ? 'spin' : ''} />Refresh results</button>
-              <button className="button secondary" onClick={() => toggleSavedSearch({ query: searchQuery, country: searchResults.country || '', timespan: searchResults.timespan === '7d' ? '7d' : '24h' })}>
-                <Bookmark size={15} />{savedSearches.some((item) => item.query.toLowerCase() === searchQuery.trim().toLowerCase() && item.country === (searchResults.country || '') && item.timespan === (searchResults.timespan === '7d' ? '7d' : '24h')) ? 'Saved search' : 'Save search'}
-              </button></div>
+            <div className="search-result-head"><div><span className="source-badge badge-live"><i />{sourceName(searchResults.source_mode)}</span><span className="source-detail">{searchResults.source_provider ? `via ${searchResults.source_provider} · ` : ''}{searchResults.articles.length} results · {searchResults.timespan === '7d' ? 'Past 7 days' : 'Past 24 hours'}{searchResults.country ? ` · ${countryOptions.find(([code]) => code === searchResults.country)?.[1] || searchResults.country}` : ''}</span></div>
+              <div className="search-result-actions"><button className="button secondary" onClick={() => void performSearch(searchResultsQuery, searchResults.country || '', searchResults.timespan === '7d' ? '7d' : '24h', true)} disabled={searching}><RefreshCw size={15} className={searching ? 'spin' : ''} />Refresh results</button>
+                <button className="button secondary" onClick={() => toggleSavedSearch({ query: searchResultsQuery, country: searchResults.country || '', timespan: searchResults.timespan === '7d' ? '7d' : '24h' })}>
+                  <Bookmark size={15} />{savedSearches.some((item) => item.query.toLowerCase() === searchResultsQuery.trim().toLowerCase() && item.country === (searchResults.country || '') && item.timespan === (searchResults.timespan === '7d' ? '7d' : '24h')) ? 'Saved search' : 'Save search'}
+                </button>
+                {searchResults.articles.length > 0 && <button className="button secondary" onClick={captureSearchForReview}><FlaskConical size={15} />Review results</button>}
+              </div></div>
             {searchResults.source_message && <p className="search-source-message">{searchResults.source_message}</p>}
             {searchResults.articles.length ? <div className="search-results story-list">{searchResults.articles.map((story) => <StoryRow key={story.id} story={story} relatedStories={searchResults.articles} onOpenRelated={(related) => void openStory(related, related.impression_id || searchResults.impression_id)} saved={saved.some((item) => item.id === story.id)} onOpen={() => void openStory(story, story.impression_id || searchResults.impression_id)} onSave={() => toggleSaved(story, story.impression_id || searchResults.impression_id)} profileId={profileId} impressionId={story.impression_id || searchResults.impression_id} onExposure={recordExposure} />)}</div>
               : <StateCard title="No matching headlines" message="Try a shorter query or a wider time range. NewsRank does not fill search results with demo stories." />}
@@ -546,6 +581,8 @@ export default function App() {
         <p className="source-explainer">{selected.url
           ? `This publisher headline was supplied through ${selected.provider_name || 'a news provider'}. NewsRank links to the publisher’s original report and does not independently fact-check it.`
           : 'This is original sample copy from the NewsRank repository, not a real publisher article.'}</p>
+        <CoverageTimeline story={selected} stories={searchResults?.articles.some((item) => item.id === selected.id) ? searchResults.articles : stories}
+          onPublisherClick={(item) => void recordEvent(item.id, 'publisher_click', item.impression_id || selectedImpressionId)} />
         {notice && <div className="notice-box" role="status">{notice}</div>}
         <div className="dialog-actions"><button className="button primary" onClick={() => toggleSaved(selected)}><Bookmark size={15} />{saved.some((item) => item.id === selected.id) ? 'Saved' : 'Save story'}</button>
           <button className="button secondary" onClick={() => hideStory(selected)}><Eye size={15} />Hide from feed</button>
@@ -655,6 +692,30 @@ function RelatedCoverage({ story, stories, onOpen }: { story: Story; stories: St
   return <div className="related-coverage"><strong>Potentially related coverage</strong>{related.map((item) => <button key={item.id} onClick={() => onOpen?.(item)}>{item.source_name || 'Publisher'} · {item.title}</button>)}<span>Title and date similarity is a discovery hint; it does not establish accuracy or corroboration.</span></div>
 }
 
+function CoverageTimeline({ story, stories, onPublisherClick }: { story: Story; stories: Story[]; onPublisherClick: (story: Story) => void }) {
+  const related = (story.related_ids || []).map((id) => stories.find((item) => item.id === id)).filter((item): item is Story => Boolean(item))
+  if (!related.length) return null
+  const timeline = [story, ...related].sort((left, right) => {
+    const leftTime = Date.parse(left.published_at || '')
+    const rightTime = Date.parse(right.published_at || '')
+    if (!Number.isFinite(leftTime)) return Number.isFinite(rightTime) ? 1 : 0
+    if (!Number.isFinite(rightTime)) return -1
+    return leftTime - rightTime
+  })
+  return <section className="coverage-timeline" aria-label="Potentially related coverage timeline">
+    <div className="timeline-heading"><div><span className="eyebrow">STORY CONTEXT</span><h3>Potentially related coverage</h3></div><span>{timeline.length} headlines</span></div>
+    <p>Ordered by available dates. Similar headlines may describe different developments; NewsRank has not verified that they report the same event.</p>
+    <ol>{timeline.map((item) => <li key={item.id} className={item.id === story.id ? 'current' : ''}>
+      <time dateTime={item.published_at || undefined}>{item.published_at ? formatPublishedAt(item.published_at, item.provider_name) : 'Date unavailable'}<small>{item.provider_name === 'GDELT' ? 'First seen' : 'Publisher date'}</small></time>
+      <div><span className="timeline-publisher">{item.source_name || 'Publisher'}</span>
+        {item.id === story.id ? <strong>{item.title}<em>Current story</em></strong>
+          : item.url ? <a href={item.url} target="_blank" rel="noopener noreferrer" onClick={() => onPublisherClick(item)}>{item.title}<ExternalLink size={12} /></a>
+            : <span>{item.title}</span>}
+      </div>
+    </li>)}</ol>
+  </section>
+}
+
 function LibraryPage({ headingRef, libraryTab, setLibraryTab, saved, history, historyStatus, historyCount, savedSearches, followedTopics, onToggleFollow, onRemoveSearch, onExploreTopic, onRunSearch, onOpen, onSave, setRoute }: {
   headingRef: RefObject<HTMLHeadingElement>; libraryTab: 'saved' | 'history' | 'following'; setLibraryTab: (tab: 'saved' | 'history' | 'following') => void
   saved: Story[]; history: HistoryEntry[]; historyStatus: LoadStatus; historyCount: number; savedSearches: SavedSearch[]; followedTopics: string[]
@@ -727,11 +788,13 @@ function StateCard({ title, message, action, onAction, loading, error }: { title
   return <div className={`state-card${error ? ' is-error' : ''}`} role={error ? 'alert' : loading ? 'status' : undefined}>{loading && <LoaderCircle size={19} className="spin" />}<div><strong>{title}</strong><p>{message}</p>{action && <button className="rail-link" onClick={onAction}>{action} <ArrowRight size={14} /></button>}</div></div>
 }
 
-function ModelStudio({ page, setPage, menuOpen, setMenuOpen, onOpenReader, onRefresh, onRefreshFeed, refreshing, headingRef, feed, results, resultsStatus, health, healthStatus, metrics, metricsStatus, loadTest, sourceHealth, engagement }: {
+function ModelStudio({ page, setPage, menuOpen, setMenuOpen, onOpenReader, onRefresh, onRefreshFeed, refreshing, headingRef, feed, results, resultsStatus, health, healthStatus, metrics, metricsStatus, loadTest, sourceHealth, engagement, manualReviews, setManualReviews, onExportManualReviews, onClearManualReviews }: {
   page: StudioPage; setPage: (page: StudioPage) => void; menuOpen: boolean; setMenuOpen: (open: boolean) => void
   onOpenReader: () => void; onRefresh: () => void; onRefreshFeed: () => void; refreshing: boolean; headingRef: RefObject<HTMLHeadingElement>
   feed: Feed | null; results: Results | null; resultsStatus: LoadStatus; health: Health | null; healthStatus: LoadStatus
   metrics: Metrics | null; metricsStatus: LoadStatus; loadTest: LoadTest | null; sourceHealth: SourceHealth | null; engagement: Engagement | null
+  manualReviews: SearchReview[]; setManualReviews: Dispatch<SetStateAction<SearchReview[]>>
+  onExportManualReviews: () => void; onClearManualReviews: () => void
 }) {
   const title = navItems.find((item) => item.id === page)?.label || 'Overview'
   const source = sourceName(feed?.source_mode)
@@ -757,7 +820,7 @@ function ModelStudio({ page, setPage, menuOpen, setMenuOpen, onOpenReader, onRef
           </div>
           {page === 'overview' && <OverviewScreen feed={feed} source={source} modelState={modelState} reportState={reportState} apiState={apiState} metrics={metrics} metricsStatus={metricsStatus} results={results} loadTest={loadTest} engagement={engagement} onInspect={() => setPage('ranking')} />}
           {page === 'ranking' && <RankingScreen feed={feed} />}
-          {page === 'evaluations' && <EvaluationScreen results={results} status={resultsStatus} />}
+          {page === 'evaluations' && <EvaluationScreen results={results} status={resultsStatus} manualReviews={manualReviews} setManualReviews={setManualReviews} onExportManualReviews={onExportManualReviews} onClearManualReviews={onClearManualReviews} />}
           {page === 'sources' && <SourcesScreen feed={feed} refreshing={refreshing} sourceHealth={sourceHealth} />}
           {page === 'serving' && <ServingScreen feed={feed} health={health} healthStatus={healthStatus} apiState={apiState} modelState={modelState} metrics={metrics} metricsStatus={metricsStatus} loadTest={loadTest} onRefresh={onRefresh} refreshing={refreshing} />}
         </main>
@@ -819,7 +882,67 @@ function RankingScreen({ feed }: { feed: Feed | null }) {
   </>
 }
 
-function EvaluationScreen({ results, status }: { results: Results | null; status: LoadStatus }) {
+function ManualEvaluationWorkspace({ reviews, setReviews, onExport, onClear }: {
+  reviews: SearchReview[]; setReviews: Dispatch<SetStateAction<SearchReview[]>>; onExport: () => void; onClear: () => void
+}) {
+  const [activeReviewId, setActiveReviewId] = useState(reviews[0]?.id || '')
+  const review = reviews.find((item) => item.id === activeReviewId) || reviews[0]
+  const summary = searchReviewSummary(reviews)
+  const stories = new Map((review?.stories || []).map((story) => [story.id, story]))
+  useEffect(() => {
+    if (!reviews.some((item) => item.id === activeReviewId)) setActiveReviewId(reviews[0]?.id || '')
+  }, [reviews, activeReviewId])
+
+  return <section className="studio-card manual-review-workspace" data-testid="manual-review-workspace">
+    <PanelTitle title="Human review of live news" subtitle="Small local judgments, kept separate from the offline MIND results" />
+    <p className="review-local-note">Search text and your labels stay in this browser after you choose <strong>Review results</strong>. They are not sent to the API, included in the Reader backup, or used to change ranking.</p>
+    <div className="manual-review-toolbar">
+      <label>Search snapshot<select aria-label="Search review snapshot" value={review?.id || ''} onChange={(event) => setActiveReviewId(event.target.value)} disabled={!reviews.length}>
+        {!reviews.length && <option value="">No snapshots captured</option>}
+        {reviews.map((item) => <option key={item.id} value={item.id}>{item.query} · {item.provider} · {formatDateTime(item.captured_at)}</option>)}
+      </select></label>
+      <div><button className="button secondary" onClick={onExport} disabled={!reviews.length}><Database size={14} />Export review data</button><button className="button text-action" onClick={onClear} disabled={!reviews.length}>Clear review data</button></div>
+    </div>
+    <div className="review-metrics-grid">
+      <Metric label="Complete Search queries" value={`${summary.completeSearches}/${reviews.length}`} />
+      <Metric label="Macro P@10" value={summary.precisionAt10 == null ? '—' : formatPercent(summary.precisionAt10)} />
+      <Metric label="Macro nDCG@10" value={summary.ndcgAt10 == null ? '—' : formatMetric(summary.ndcgAt10)} />
+      <Metric label="Related suggestion precision" value={summary.suggestionPrecision == null ? '—' : formatPercent(summary.suggestionPrecision)} />
+    </div>
+    <p className="evidence-caption">Search metrics include only fully labeled top-10 results. Precision divides by 10; missing result slots count as nonrelevant. nDCG excludes queries with no relevant labels. A single reviewer’s small sample is exploratory, not a benchmark.</p>
+    {!review ? <StateCard title="No Search snapshot to review" message="Run a query in Reader Search, then choose Review results. The query is saved locally only after that action." /> : <>
+      <div className="review-run-summary"><strong>{review.query}</strong><span>{review.provider} · {review.country || 'Global'} · Past {review.timespan === '7d' ? '7 days' : '24 hours'} · captured {formatDateTime(review.captured_at)}</span></div>
+      <div className="review-section-heading"><div><h3>Search relevance</h3><p>Rate the first ten results for this query’s intent.</p></div><span>{review.stories.slice(0, 10).filter((story) => story.relevance !== null).length}/{Math.min(10, review.stories.length)} labeled</span></div>
+      {!review.stories.length ? <p className="footnote">This search returned no stories to judge.</p> : <div className="review-story-list">{review.stories.slice(0, 10).map((story) => <article className="review-story" key={story.id}>
+        <span className="review-rank">{story.rank}</span><div className="review-story-copy"><span>{story.source_name}</span><strong>{story.title}</strong></div>
+        <div className="review-choice-group" role="group" aria-label={`Relevance for result ${story.rank}`}>
+          {([['0', 'Unrelated', 0], ['1', 'Partial', 1], ['2', 'Direct', 2]] as const).map(([score, label, value]) => <button key={score} aria-pressed={story.relevance === value} className={story.relevance === value ? 'selected' : ''} onClick={() => setReviews((current) => updateSearchReviewStory(current, review.id, story.id, value as RelevanceLabel))}>{score} · {label}</button>)}
+        </div>
+      </article>)}</div>}
+
+      <div className="review-section-heading"><div><h3>Related coverage pairs</h3><p>Judge whether each pair concerns the same specific event.</p></div></div>
+      <p className="evidence-caption">All suggested pairs in this snapshot are included, plus up to five randomly sampled pairs the matcher did not suggest. Unclear labels are shown separately. The unsuggested sample is exploratory, so NewsRank does not report recall.</p>
+      {!review.pairs.length ? <p className="footnote">No candidate pairs are available in this Search snapshot.</p> : <div className="review-pair-list">{review.pairs.map((pair) => {
+        const left = stories.get(pair.left_id)
+        const right = stories.get(pair.right_id)
+        if (!left || !right) return null
+        return <article className="review-pair" key={pair.id}>
+          <div className="review-pair-label"><span className={pair.suggested ? 'suggested' : 'sampled'}>{pair.suggested ? 'Suggested match' : 'Unmatched sample'}</span><span>{left.source_name} · #{left.rank} — {right.source_name} · #{right.rank}</span></div>
+          <div className="review-pair-headlines"><strong>{left.title}</strong><strong>{right.title}</strong></div>
+          <div className="review-choice-group" role="group" aria-label="Same event judgment">
+            {([['same_event', 'Same event'], ['different_event', 'Different event'], ['unclear', 'Unclear']] as const).map(([value, label]) => <button key={value} aria-pressed={pair.judgment === value} className={pair.judgment === value ? 'selected' : ''} onClick={() => setReviews((current) => updateSearchReviewPair(current, review.id, pair.id, value as EventLabel))}>{label}</button>)}
+          </div>
+        </article>
+      })}</div>}
+      <p className="evidence-caption">Suggested pairs judged unclear: {summary.unclearSuggestions}. Same-event cases in sampled unmatched pairs: {summary.sampledMisses}/{summary.sampledUnmatchedPairs || 0} labeled. These labels assess event matching only; they do not establish factual accuracy or corroboration.</p>
+    </>}
+  </section>
+}
+
+function EvaluationScreen({ results, status, manualReviews, setManualReviews, onExportManualReviews, onClearManualReviews }: {
+  results: Results | null; status: LoadStatus; manualReviews: SearchReview[]; setManualReviews: Dispatch<SetStateAction<SearchReview[]>>
+  onExportManualReviews: () => void; onClearManualReviews: () => void
+}) {
   const metric = (name: string, key: 'ndcg_at_10' | 'mrr') => results?.models?.[name]?.[key]
   const delta = (name: string, key: 'ndcg_at_10' | 'mrr') => name === 'recent_popularity' ? (metric(name, key) == null ? null : 0) : results?.delta_vs_recent_popularity?.[name]?.[key]
   const available = status === 'ready' && results?.available
@@ -827,7 +950,8 @@ function EvaluationScreen({ results, status }: { results: Results | null; status
   const eligible = retrieval?.eligible_clicked_items
   const clicked = retrieval?.clicked_items
   const slices = results?.simulations
-  return <><EvidenceBanner>{status === 'error' ? 'The evaluation endpoint could not be reached, so the local report state is unknown.' : available ? 'Values below are read from the local evaluation report.' : 'No measured MIND evaluation file is attached. Blank cells mean unmeasured or unavailable, not zero performance.'} Offline replay does not establish causal online lift.</EvidenceBanner>
+  return <><ManualEvaluationWorkspace reviews={manualReviews} setReviews={setManualReviews} onExport={onExportManualReviews} onClear={onClearManualReviews} />
+    <EvidenceBanner>{status === 'error' ? 'The evaluation endpoint could not be reached, so the local report state is unknown.' : available ? 'Values below are read from the local evaluation report.' : 'No measured MIND evaluation file is attached. Blank cells mean unmeasured or unavailable, not zero performance.'} Offline replay does not establish causal online lift.</EvidenceBanner>
     <section className="studio-stat-grid"><StatCard label="Dataset" value={results?.dataset || 'MIND-small'} detail="Research scope · user accepts the dataset license" icon={Database} /><StatCard label="nDCG@10" value={available ? formatMetric(metric('lightgbm_lambdarank', 'ndcg_at_10')) : '—'} detail={available ? 'Measured LightGBM LambdaRank' : 'No measured report attached'} icon={BarChart3} /><StatCard label="MRR" value={available ? formatMetric(metric('lightgbm_lambdarank', 'mrr')) : '—'} detail={available ? `${results?.holdout_impressions?.toLocaleString() || '—'} holdout impressions` : 'No measured report attached'} icon={Activity} /><StatCard label="Recall@100" value={available ? formatMetric(retrieval?.clicked_item_recall_at_100) : '—'} detail={available ? `${retrieval?.sampled_impressions ?? 0} sampled impressions · eligible clicks ${eligible ?? 0}/${clicked ?? 0} (${formatPercent(retrieval?.eligible_fraction)} eligible)` : 'No measured report attached'} icon={Eye} /></section>
     {status === 'loading' && <StateCard title="Checking for measured results" message="Reading the local evaluation report." loading />}{status === 'error' && <StateCard title="Evaluation unavailable" message="The results endpoint could not be reached." error />}
     <section className="studio-card"><PanelTitle title="Model comparison" subtitle="Same logged impressions · same time boundary" /><div className="data-table-wrap"><table><thead><tr><th>Method</th><th>Role</th><th>nDCG@10</th><th>MRR</th><th>Δ nDCG@10</th><th>Δ MRR</th></tr></thead><tbody>
@@ -874,8 +998,8 @@ function Metric({ label, value }: { label: string; value: string }) { return <di
 function ComparisonRow({ label, detail, role, ndcg, mrr, deltaNdcg, deltaMrr }: { label: string; detail: string; role: string; ndcg: number | null | undefined; mrr: number | null | undefined; deltaNdcg: number | null | undefined; deltaMrr: number | null | undefined }) { return <tr><td><strong>{label}</strong><small>{detail}</small></td><td>{role}</td><td>{formatMetric(ndcg)}</td><td>{formatMetric(mrr)}</td><td>{formatDelta(deltaNdcg)}</td><td>{formatDelta(deltaMrr)}</td></tr> }
 
 function studioEyebrow(page: StudioPage) { return ({ overview: 'RECOMMENDATION WORKSPACE', ranking: 'RECOMMENDATION INTELLIGENCE', evaluations: 'MODEL QUALITY', sources: 'DATA ENGINEERING', serving: 'SYSTEM RELIABILITY' })[page] }
-function studioTitle(page: StudioPage) { return ({ overview: 'Model overview', ranking: 'Ranking inspector', evaluations: 'Offline evaluations', sources: 'Data & sources', serving: 'Serving health' })[page] }
-function studioDescription(page: StudioPage) { return ({ overview: 'Understand the recommendation stack, evidence and next release gates.', ranking: 'Inspect the stages and context behind a feed decision.', evaluations: 'Compare ranking methods on a chronological held-out replay.', sources: 'Keep provider freshness, rights and data versions visible.', serving: 'Track actual readiness, fallback behavior and latency evidence.' })[page] }
+function studioTitle(page: StudioPage) { return ({ overview: 'Model overview', ranking: 'Ranking inspector', evaluations: 'Evaluation & review', sources: 'Data & sources', serving: 'Serving health' })[page] }
+function studioDescription(page: StudioPage) { return ({ overview: 'Understand the recommendation stack, evidence and next release gates.', ranking: 'Inspect the stages and context behind a feed decision.', evaluations: 'Review live Search quality locally and compare offline MIND ranking results.', sources: 'Keep provider freshness, rights and data versions visible.', serving: 'Track actual readiness, fallback behavior and latency evidence.' })[page] }
 function sourceName(mode?: Feed['source_mode']) { return ({ live: 'Live headlines', live_cached: 'Cached headlines', demo: 'Sample catalog', unavailable: 'Sources unavailable' } as Record<string, string>)[mode || 'unavailable'] }
 function capitalize(value: string) { return value ? value[0].toUpperCase() + value.slice(1) : value }
 function formatPublishedAt(value?: string, provider?: string) {

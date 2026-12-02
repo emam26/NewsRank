@@ -1,5 +1,6 @@
 import json
 import sqlite3
+from datetime import datetime, timezone
 from urllib.parse import parse_qs, urlsplit
 from uuid import UUID, uuid4
 from fastapi import HTTPException
@@ -427,6 +428,8 @@ def test_gdelt_search_adapter_uses_bounded_plain_phrase_and_normalizes_results(m
 
 def test_search_cache_keys_query_country_and_timespan_and_can_refresh(monkeypatch):
     news_source.clear_cache()
+    monkeypatch.setattr(news_source, "API_KEY", "")
+    monkeypatch.setattr(news_source, "FREENEWSAPI_KEY", "")
     calls = []
 
     def fetch(query, *, country="", timespan="24h"):
@@ -445,13 +448,15 @@ def test_search_cache_keys_query_country_and_timespan_and_can_refresh(monkeypatc
 
 def test_search_cache_is_bounded_and_refresh_failure_uses_stale_query_results(monkeypatch):
     news_source.clear_cache()
+    monkeypatch.setattr(news_source, "API_KEY", "")
+    monkeypatch.setattr(news_source, "FREENEWSAPI_KEY", "")
     monkeypatch.setattr(news_source, "SEARCH_CACHE_MAX_ENTRIES", 2)
     fail = False
 
     def fetch(query, *, country="", timespan="24h"):
         if fail:
             raise news_source.NewsSourceError("private provider detail")
-        return [{"id": query, "title": query}]
+        return [{"id": query, "title": query, "published_at": datetime.now(timezone.utc).isoformat()}]
 
     monkeypatch.setattr(news_source, "_request_gdelt_search", fetch)
     for query in ("first story", "second story", "third story"):
@@ -459,10 +464,11 @@ def test_search_cache_is_bounded_and_refresh_failure_uses_stale_query_results(mo
     assert len(news_source._search_cache) == 2
 
     fail = True
-    articles, state = news_source.fetch_search_headlines("third story", force_refresh=True)
+    articles, state, provider = news_source.fetch_search_headlines("third story", force_refresh=True)
 
     assert state == "stale"
-    assert articles == [{"id": "third story", "title": "third story"}]
+    assert provider == "GDELT"
+    assert articles[0]["id"] == "third story"
     news_source.clear_cache()
 
 
@@ -475,7 +481,7 @@ def test_search_endpoint_records_surface_without_logging_or_storing_query(tmp_pa
         "url": "https://publisher.example/search-story", "source_name": "Example Publisher",
         "provider_name": "GDELT", "provider_rank": 0,
     }
-    monkeypatch.setattr(api, "fetch_search_headlines", lambda query, **kwargs: calls.append((query, kwargs)) or ([story], "live"))
+    monkeypatch.setattr(api, "fetch_search_headlines", lambda query, **kwargs: calls.append((query, kwargs)) or ([story], "live", "GDELT"))
     api.initialize_db()
 
     with TestClient(api.app) as client:
@@ -490,6 +496,7 @@ def test_search_endpoint_records_surface_without_logging_or_storing_query(tmp_pa
     assert body["country"] == "BD"
     assert body["timespan"] == "7d"
     assert body["source_mode"] == "live"
+    assert body["source_provider"] == "GDELT"
     assert body["articles"] == [{**story, "related_ids": []}]
     assert "query" not in body
     assert calls == [("sentinelxylophone world news", {"country": "BD", "timespan": "7d", "force_refresh": False})]
@@ -504,7 +511,7 @@ def test_search_endpoint_records_surface_without_logging_or_storing_query(tmp_pa
 def test_search_validation_empty_results_and_sanitized_provider_failure(tmp_path, monkeypatch):
     monkeypatch.setattr(api, "DB_PATH", tmp_path / "search-validation.sqlite")
     api.initialize_db()
-    monkeypatch.setattr(api, "fetch_search_headlines", lambda *_args, **_kwargs: ([], "unavailable"))
+    monkeypatch.setattr(api, "fetch_search_headlines", lambda *_args, **_kwargs: ([], "unavailable", None))
 
     with TestClient(api.app) as client:
         empty = client.post("/api/search", json={"query": "no matching stories"})
@@ -653,7 +660,7 @@ def test_feed_and_search_attach_related_ids_as_discovery_hints(tmp_path, monkeyp
          "url": "https://beta.example/story/b", "published_at": "2026-12-01T12:30:00Z", "provider_rank": 1},
     ]
     monkeypatch.setattr(api, "fetch_headlines", lambda *_args, **_kwargs: (articles, "live"))
-    monkeypatch.setattr(api, "fetch_search_headlines", lambda *_args, **_kwargs: (articles, "live"))
+    monkeypatch.setattr(api, "fetch_search_headlines", lambda *_args, **_kwargs: (articles, "live", "GDELT"))
     relation_calls = []
 
     def related_for_fixture(items):
@@ -753,7 +760,7 @@ def test_search_engagement_is_separate_from_recommendation_funnel(tmp_path, monk
         "published_at": "2026-12-02T10:30:00Z", "provider_rank": 0,
     }
     monkeypatch.setattr(api, "fetch_headlines", lambda *_args, **_kwargs: ([feed_story], "live"))
-    monkeypatch.setattr(api, "fetch_search_headlines", lambda *_args, **_kwargs: ([search_story], "live"))
+    monkeypatch.setattr(api, "fetch_search_headlines", lambda *_args, **_kwargs: ([search_story], "live", "GDELT"))
     api.initialize_db()
 
     feed = api.feed(profile_id="new", category="all", limit=5)

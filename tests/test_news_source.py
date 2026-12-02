@@ -1,4 +1,5 @@
 import json
+from datetime import datetime, timezone
 from urllib.parse import parse_qsl, urlsplit
 
 from newsrank import news_source
@@ -44,6 +45,125 @@ def test_fetch_headlines_normalizes_attribution_and_caches(monkeypatch):
     assert articles[0]["id"] == cached[0]["id"]
     assert len(calls) == 1
     news_source.clear_cache()
+
+
+def test_search_falls_back_to_gnews_after_gdelt_error_and_caches_provider(monkeypatch):
+    news_source.clear_cache()
+    monkeypatch.setattr(news_source, "API_KEY", "local-test-key")
+    monkeypatch.setattr(news_source, "FREENEWSAPI_KEY", "local-test-free-key")
+    calls = []
+
+    def fail_gdelt(*_args, **_kwargs):
+        calls.append("GDELT")
+        raise news_source.NewsSourceError("private diagnostic")
+
+    story = {
+        "id": "gnews-story", "title": "GNews search result", "provider_name": "GNews",
+        "published_at": datetime.now(timezone.utc).isoformat(),
+    }
+    monkeypatch.setattr(news_source, "_request_gdelt_search", fail_gdelt)
+    monkeypatch.setattr(news_source, "_request_gnews_search", lambda *_args, **_kwargs: calls.append("GNews") or [story])
+    monkeypatch.setattr(news_source, "_request_freenews_search", lambda *_args, **_kwargs: calls.append("FreeNewsApi.io") or [])
+
+    articles, state, provider = news_source.fetch_search_headlines("climate policy")
+    cached, cached_state, cached_provider = news_source.fetch_search_headlines("climate policy")
+
+    assert calls == ["GDELT", "GNews"]
+    assert (state, provider) == ("live", "GNews")
+    assert (cached_state, cached_provider) == ("live", "GNews")
+    assert articles == cached == [story]
+    news_source.clear_cache()
+
+
+def test_valid_empty_search_result_does_not_call_fallback_providers(monkeypatch):
+    news_source.clear_cache()
+    monkeypatch.setattr(news_source, "API_KEY", "local-test-key")
+    monkeypatch.setattr(news_source, "FREENEWSAPI_KEY", "local-test-free-key")
+    monkeypatch.setattr(news_source, "_request_gdelt_search", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(news_source, "_request_gnews_search", lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("valid empty GDELT response must stop fallback")))
+    monkeypatch.setattr(news_source, "_request_freenews_search", lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("valid empty GDELT response must stop fallback")))
+
+    articles, state, provider = news_source.fetch_search_headlines("climate policy")
+
+    assert articles == []
+    assert (state, provider) == ("live", "GDELT")
+    news_source.clear_cache()
+
+
+def test_search_skips_gnews_country_unsupported_by_provider_and_short_freenews_query(monkeypatch):
+    news_source.clear_cache()
+    monkeypatch.setattr(news_source, "API_KEY", "local-test-key")
+    monkeypatch.setattr(news_source, "FREENEWSAPI_KEY", "local-test-free-key")
+    calls = []
+
+    def fail_gdelt(*_args, **_kwargs):
+        calls.append("GDELT")
+        raise news_source.NewsSourceError("provider unavailable")
+
+    monkeypatch.setattr(news_source, "_request_gdelt_search", fail_gdelt)
+    monkeypatch.setattr(news_source, "_request_gnews_search", lambda *_args, **_kwargs: calls.append("GNews") or [])
+    monkeypatch.setattr(news_source, "_request_freenews_search", lambda *_args, **_kwargs: calls.append("FreeNewsApi.io") or [])
+
+    articles, state, provider = news_source.fetch_search_headlines("AI policy", country="ZA", force_refresh=True)
+
+    assert calls == ["GDELT"]
+    assert (articles, state, provider) == ([], "unavailable", None)
+    news_source.clear_cache()
+
+
+def test_gnews_search_uses_search_endpoint_and_provider_limits(monkeypatch):
+    monkeypatch.setattr(news_source, "API_KEY", "local-test-key")
+    monkeypatch.setattr(news_source, "_gnews_last_request", 0)
+    now = datetime.now(timezone.utc).isoformat()
+    requests = []
+    monkeypatch.setattr(news_source, "urlopen", lambda request, **_kwargs: requests.append(request) or FakeResponse({"articles": [{
+        "title": "A climate policy headline", "url": "https://publisher.example/story",
+        "publishedAt": now, "source": {"name": "Example Publisher", "url": "https://publisher.example"},
+    }]}))
+
+    articles = news_source._request_gnews_search("climate policy", country="BD", timespan="7d")
+
+    request = requests[0]
+    params = dict(parse_qsl(urlsplit(request.full_url).query))
+    assert urlsplit(request.full_url).path.endswith("/api/v4/search")
+    assert params["q"] == "climate policy"
+    assert params["lang"] == "en"
+    assert params["country"] == "bd"
+    assert params["max"] == "10"
+    assert params["sortby"] == "relevance"
+    assert params["in"] == "title,description"
+    assert params["from"]
+    assert "to" not in params
+    assert articles[0]["provider_name"] == "GNews"
+
+
+def test_freenews_search_uses_title_only_and_discards_article_body(monkeypatch):
+    now = datetime.now(timezone.utc).isoformat()
+    calls = []
+
+    def fake_request(path, params):
+        calls.append((path, params))
+        if path == "/v1/news":
+            return {"data": [{"uuid": "story-uuid", "title": "Climate policy headline", "publisher": "Publisher", "published_at": now}]}
+        return {"data": {
+            "title": "Climate policy headline", "publisher": "Publisher", "original_url": "https://publisher.example/story",
+            "published_at": now, "thumbnail": "https://publisher.example/image.jpg", "body": "private article body",
+        }}
+
+    monkeypatch.setattr(news_source, "_freenews_request", fake_request)
+
+    articles = news_source._request_freenews_search("climate policy", country="BD", timespan="7d")
+
+    path, params = calls[0]
+    assert path == "/v1/news"
+    assert params["in_title"] == "climate policy"
+    assert params["country"] == "BD"
+    assert params["language"] == "en"
+    assert params["published_after"] and params["published_before"]
+    assert not {"q", "in_subtitle", "in_body"} & set(params)
+    assert articles[0]["provider_name"] == "FreeNewsApi.io"
+    assert "body" not in articles[0]
+    assert all("private article body" not in str(article) for article in articles)
 
 
 def test_gnews_scroll_pages_continue_to_provider_limit_and_are_cached(monkeypatch):
