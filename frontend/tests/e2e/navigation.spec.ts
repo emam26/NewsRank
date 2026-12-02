@@ -40,12 +40,13 @@ async function stubApi(page: Page, withMore = false) {
       case '/api/feed':
         feedRequests.push(requestUrl)
         const impressionId = `playwright-impression-${feedRequests.length}`
+        const country = requestUrl.searchParams.get('country') || undefined
         if (requestUrl.searchParams.has('cursor') && withMore) {
           cursorImpressions.push(impressionId)
           const article = { ...smokeFeed.articles[0], id: 'playwright-story-2', title: 'Second paged story' }
-          body = { ...smokeFeed, impression_id: impressionId, articles: [{ ...article, impression_id: impressionId }], has_more: false, next_cursor: null }
+          body = { ...smokeFeed, country, impression_id: impressionId, articles: [{ ...article, impression_id: impressionId }], has_more: false, next_cursor: null }
         } else {
-          body = { ...smokeFeed, impression_id: impressionId, articles: smokeFeed.articles.map((article) => ({ ...article, impression_id: impressionId })), has_more: withMore, next_cursor: withMore ? 'snapshot:20' : null }
+          body = { ...smokeFeed, country, impression_id: impressionId, articles: smokeFeed.articles.map((article) => ({ ...article, impression_id: impressionId })), has_more: withMore, next_cursor: withMore ? 'snapshot:20' : null }
         }
         break
       case '/api/profiles':
@@ -195,4 +196,14 @@ test('sends local topic preferences and hidden stories with feed requests', asyn
   await page.getByRole('button', { name: 'Read preview' }).click()
   await page.getByRole('button', { name: 'Hide from feed' }).click()
   await expect.poll(() => tracking.feedRequests.at(-1)?.searchParams.get('hidden_ids')).toBe('playwright-story-1')
+})
+
+test('country selector requests country-focused headlines and shows the active country', async ({ page }) => {
+  const tracking = await stubApi(page)
+  await page.goto('/')
+
+  await page.getByLabel('News country').selectOption('BD')
+
+  await expect.poll(() => tracking.feedRequests.some((url) => url.searchParams.get('country') === 'BD')).toBe(true)
+  await expect(page.getByText('Country focus · Bangladesh')).toBeVisible()
 })

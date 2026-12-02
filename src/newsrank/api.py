@@ -18,7 +18,7 @@ from pydantic import BaseModel
 
 from .features import FEATURE_CONTRACT_VERSION
 from .recommender import TOPIC_PREFERENCE_BOOST, get_ranker_status, load_catalog, rank_articles
-from .news_source import can_fetch_gnews_page, fetch_gnews_page, fetch_headlines, get_source_status
+from .news_source import COUNTRIES, can_fetch_gnews_page, fetch_gnews_page, fetch_headlines, get_source_status
 
 ROOT = Path(__file__).resolve().parents[2]
 DB_PATH = Path(os.getenv("NEWSRANK_DB_PATH", ROOT / "data" / "newsrank.db"))
@@ -243,7 +243,11 @@ def feed(
     preferred_topics: str = "",
     hidden_ids: str = "",
     cursor: str = "",
+    country: str = "",
 ):
+    country = country.upper()
+    if country and country not in COUNTRIES:
+        raise HTTPException(status_code=400, detail="Unsupported country selection")
     with connect() as db:
         profile = db.execute("SELECT id FROM profiles WHERE id=?", (profile_id,)).fetchone()
         if profile is None:
@@ -260,13 +264,13 @@ def feed(
                 raise ValueError
             offset = int(raw_offset)
             provider_page = int(raw_provider_page)
-            if offset < 0 or provider_page < 0 or provider_page > 5:
+            if offset < 0 or provider_page < 0 or provider_page > 100:
                 raise ValueError
         except ValueError as error:
             raise HTTPException(status_code=400, detail="Invalid feed cursor") from error
         snapshot = _get_feed_snapshot(snapshot_id, profile_id)
         metadata = snapshot["metadata"]
-        if (metadata["tab"], metadata["category"]) != (tab, category):
+        if (metadata["tab"], metadata["category"], metadata.get("country", "")) != (tab, category, country):
             raise HTTPException(status_code=400, detail="Feed filters changed; refresh to start a new feed.")
         selected_topics = metadata["preferred_topics"]
         with snapshot["page_lock"]:
@@ -274,7 +278,9 @@ def feed(
                 if provider_page != snapshot["next_gnews_page"]:
                     raise HTTPException(status_code=400, detail="Invalid feed cursor")
                 try:
-                    more_articles, provider_has_more = fetch_gnews_page(snapshot["news_category"], provider_page)
+                    more_articles, provider_has_more = fetch_gnews_page(
+                        snapshot["news_category"], provider_page, snapshot["country"]
+                    )
                 except Exception as error:
                     raise HTTPException(status_code=502, detail="The news provider could not load another page. Try again.") from error
                 known_ids = {article["id"] for article in snapshot["articles"]}
@@ -303,13 +309,18 @@ def feed(
             news_category = "general" if tab == "trending" or profile_id == "new" else profile_id
         else:
             news_category = "general" if category == "all" else category
-        candidates, state = fetch_headlines(news_category, force_refresh=refresh)
+        candidates, state = fetch_headlines(news_category, country=country, force_refresh=refresh)
         if candidates:
             source_mode = "live_cached" if state == "stale" else "live"
             providers = list(dict.fromkeys(item.get("provider_name", "News provider") for item in candidates))
             provider_label = ", ".join(providers)
             category_label = "headlines across topics" if category == "all" else f"{news_category} headlines"
-            if tab == "trending" and providers == ["GNews"]:
+            if country:
+                source_message = (
+                    f"Country-focused headlines for {COUNTRIES[country][0]} from {provider_label}. "
+                    "English-language results may include coverage about the country as well as publishers located there."
+                )
+            elif tab == "trending" and providers == ["GNews"]:
                 source_message = "GNews headlines use Google News rankings; this view is not ranked by NewsRank reader clicks."
             elif tab == "trending" and "GNews" in providers:
                 source_message = f"Live headlines from {provider_label}. GNews headlines follow Google News ordering; this is not NewsRank reader-click popularity."
@@ -318,15 +329,23 @@ def feed(
             else:
                 source_message = f"Live {category_label} from {provider_label}. Preview openings and publisher clicks update this local profile's ranking."
             if source_mode == "live_cached":
-                source_message = f"Live sources are temporarily unavailable; showing the last cached headlines from {provider_label}."
+                if country:
+                    source_message = f"Live sources are temporarily unavailable; showing cached country-focused headlines for {COUNTRIES[country][0]} from {provider_label}."
+                else:
+                    source_message = f"Live sources are temporarily unavailable; showing the last cached headlines from {provider_label}."
         else:
-            candidates = ARTICLES if news_category == "general" else [
-                article for article in ARTICLES if article.get("category", "").lower() == news_category
-            ]
-            source_mode = "demo" if state == "demo" else "unavailable"
-            if state == "unavailable":
-                source_message = "Live news sources are unavailable; showing the original sample stories."
+            if country:
+                candidates = []
+                source_mode = "unavailable"
+                source_message = f"No live headlines are available for {COUNTRIES[country][0]} right now. Unfiltered sample stories are not shown."
             else:
+                candidates = ARTICLES if news_category == "general" else [
+                    article for article in ARTICLES if article.get("category", "").lower() == news_category
+                ]
+                source_mode = "demo" if state == "demo" else "unavailable"
+            if not country and state == "unavailable":
+                source_message = "Live news sources are unavailable; showing the original sample stories."
+            elif not country:
                 source_message = "Showing original sample stories. GDELT is enabled by default; add news provider keys or RSS feed URLs to your local .env for more sources."
 
         allowed_topics = {"world", "business", "technology", "science", "health", "sports", "entertainment"}
@@ -406,10 +425,12 @@ def feed(
             "preferred_topics": sorted(selected_topics),
             "topic_preference_boost": TOPIC_PREFERENCE_BOOST if selected_topics else 0.0,
             "excluded_story_count": excluded_story_count,
+            "country": country,
         }
         next_gnews_page = 2 if gnews_first_page_count >= 10 and can_fetch_gnews_page(2) else 0
         snapshot_id = _store_feed_snapshot(ranked_stories, metadata, {
             "news_category": news_category,
+            "country": country,
             "next_gnews_page": next_gnews_page,
             "is_live": is_live,
             "ranking_context": {

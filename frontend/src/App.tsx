@@ -14,6 +14,14 @@ type ReaderPage = 'feed' | 'library' | 'preferences'
 type StudioPage = 'overview' | 'ranking' | 'evaluations' | 'sources' | 'serving'
 type Workspace = 'reader' | 'studio'
 type LoadStatus = 'loading' | 'ready' | 'error'
+const countryOptions = [
+  ['BD', 'Bangladesh'], ['US', 'United States'], ['GB', 'United Kingdom'], ['IN', 'India'], ['PK', 'Pakistan'],
+  ['CA', 'Canada'], ['AU', 'Australia'], ['NZ', 'New Zealand'], ['SG', 'Singapore'], ['ZA', 'South Africa'],
+  ['NG', 'Nigeria'], ['KE', 'Kenya'], ['IE', 'Ireland'], ['AE', 'United Arab Emirates'], ['FR', 'France'],
+  ['DE', 'Germany'], ['IT', 'Italy'], ['ES', 'Spain'], ['JP', 'Japan'], ['BR', 'Brazil'], ['MY', 'Malaysia'],
+  ['PH', 'Philippines'], ['ID', 'Indonesia'], ['TH', 'Thailand'], ['EG', 'Egypt'], ['SA', 'Saudi Arabia'],
+  ['UA', 'Ukraine'], ['IL', 'Israel'], ['KR', 'South Korea'], ['MX', 'Mexico'],
+] as const
 type Story = {
   id: string; category: string; subcategory?: string; title: string; summary?: string
   impression_id?: string
@@ -23,7 +31,7 @@ type Story = {
 }
 type Profile = { id: string; name: string; description: string; history_count: number }
 type Feed = {
-  impression_id: string; served_at?: string; profile_id: string; tab: string; category: string
+  impression_id: string; served_at?: string; profile_id: string; tab: string; category: string; country?: string
   history_count: number; fallback: boolean; source_mode: 'live' | 'live_cached' | 'demo' | 'unavailable'
   source_message: string; ranking_mode?: string; ranker_fallback?: boolean
   ranking_fallback_reason?: string | null; feature_contract_version?: string; preferred_topics?: string[]; topic_preference_boost?: number; articles: Story[]
@@ -59,7 +67,7 @@ type Engagement = {
   exposure_rate: number | null; note: string
   position_funnel: { position: number; served: number; exposed: number; previewed: number; publisher_clicked: number }[]
 }
-type Preferences = { personalized: boolean; topics: string[] }
+type Preferences = { personalized: boolean; topics: string[]; country?: string }
 type HistoryResponse = { entries: HistoryEntry[] }
 
 const navItems: { id: StudioPage; label: string; icon: typeof Activity }[] = [
@@ -126,7 +134,7 @@ export default function App() {
   const feedRef = useRef<Feed | null>(null)
   const previousRoute = useRef('reader-feed')
 
-  const preferences = preferencesByProfile[profileId] || { personalized: true, topics: ['technology'] }
+  const preferences = preferencesByProfile[profileId] || { personalized: true, topics: ['technology'], country: '' }
   const saved = savedByProfile[profileId] || []
   const hidden = hiddenByProfile[profileId] || []
   const profile = profiles.find((item) => item.id === profileId)
@@ -143,6 +151,7 @@ export default function App() {
     const apiTab = tab === 'headlines' || preferencesByProfile[profileId]?.personalized === false ? 'trending' : 'for-you'
     try {
       const params = new URLSearchParams({ profile_id: profileId, tab: apiTab, category, limit: '20' })
+      if (preferencesByProfile[profileId]?.country) params.set('country', preferencesByProfile[profileId].country!)
       if (forceRefresh) params.set('refresh', 'true')
       const preferredTopics = apiTab === 'for-you' ? (preferencesByProfile[profileId]?.topics || ['technology']) : []
       if (preferredTopics.length) params.set('preferred_topics', preferredTopics.join(','))
@@ -180,6 +189,7 @@ export default function App() {
     try {
       const apiTab = tab === 'headlines' || preferencesByProfile[profileId]?.personalized === false ? 'trending' : 'for-you'
       const params = new URLSearchParams({ profile_id: profileId, tab: apiTab, category, limit: '20', cursor: currentFeed.next_cursor })
+      if (preferencesByProfile[profileId]?.country) params.set('country', preferencesByProfile[profileId].country!)
       const preferredTopics = apiTab === 'for-you' ? (preferencesByProfile[profileId]?.topics || ['technology']) : []
       if (preferredTopics.length) params.set('preferred_topics', preferredTopics.join(','))
       const hiddenIds = hiddenByProfile[profileId] || []
@@ -332,8 +342,9 @@ export default function App() {
             </div>
             <button className="button secondary refresh-button" onClick={() => void loadFeed({ forceRefresh: true, previousIds: new Set(feed?.articles.map((article) => article.id) || []) })} disabled={busy || refreshingFeed}><RefreshCw size={16} className={busy || refreshingFeed ? 'spin' : ''} />{busy || refreshingFeed ? 'Checking sources…' : 'Refresh feed'}</button>
           </section>
-          <CategoryNav category={category} setCategory={setCategory} />
+      <CategoryNav category={category} setCategory={setCategory} country={preferences.country || ''} setCountry={(country) => updatePreferences({ country })} />
           <SourceBar feed={feed} count={stories.length} personalized={preferences.personalized} />
+          {feed?.country && <div className="country-note" role="note">{feed.source_message}</div>}
           {notice && <div className="notice-box reader-notice" role="status">{notice}</div>}
           {error && <StateCard title="Feed unavailable" message={error} action="Try again" onAction={() => void loadFeed({ forceRefresh: true, previousIds: new Set(feed?.articles.map((article) => article.id) || []) })} error />}
           {busy && !error && <StateCard title="Gathering your stories" message="Checking connected news sources and your local profile." loading />}
@@ -404,14 +415,22 @@ function ReaderHeader({ tab, setTab, page, setRoute, openStudio }: {
   </div></header>
 }
 
-function CategoryNav({ category, setCategory }: { category: Category; setCategory: (category: Category) => void }) {
-  return <nav className="category-nav" aria-label="News categories">{categories.map((item) => <button key={item} className={category === item ? 'active' : ''} aria-pressed={category === item} onClick={() => setCategory(item)}>{item === 'all' ? 'All' : capitalize(item)}</button>)}</nav>
+function CategoryNav({ category, setCategory, country, setCountry }: {
+  category: Category; setCategory: (category: Category) => void; country: string; setCountry: (country: string) => void
+}) {
+  return <nav className="category-nav" aria-label="News categories">
+    {categories.map((item) => <button key={item} className={category === item ? 'active' : ''} aria-pressed={category === item} onClick={() => setCategory(item)}>{item === 'all' ? 'All' : capitalize(item)}</button>)}
+    <label className="country-filter">News from <select aria-label="News country" value={country} onChange={(event) => setCountry(event.target.value)}>
+      <option value="">Global</option>{countryOptions.map(([code, name]) => <option key={code} value={code}>{name}</option>)}
+    </select></label>
+  </nav>
 }
 
 function SourceBar({ feed, count, personalized }: { feed: Feed | null; count: number; personalized: boolean }) {
   const source = feed?.source_mode || 'unavailable'
   const ordering = feed?.ranking_mode === 'provider_order' ? 'Provider ordering' : feed?.ranking_mode === 'topic_preference' ? 'Topic preference ordering' : feed?.preferred_topics?.length ? 'Profile + topic preferences' : personalized ? 'Local profile ordering' : 'Provider ordering'
-  return <div className="source-bar"><span className={`source-badge badge-${source}`}><i />{sourceName(source)}</span><span className="source-detail">{feed?.source_mode === 'demo' || feed?.source_mode === 'unavailable' ? 'Original sample catalog' : ordering}</span><span className="story-count">{count} stories loaded</span></div>
+  const countryName = countryOptions.find(([code]) => code === feed?.country)?.[1]
+  return <div className="source-bar"><span className={`source-badge badge-${source}`}><i />{sourceName(source)}</span><span className="source-detail">{countryName ? `Country focus · ${countryName}` : feed?.source_mode === 'demo' || feed?.source_mode === 'unavailable' ? 'Original sample catalog' : ordering}</span><span className="story-count">{count} stories loaded</span></div>
 }
 
 function StoryImage({ story, className = '' }: { story: Story; className?: string }) {

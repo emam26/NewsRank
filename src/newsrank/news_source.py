@@ -25,8 +25,8 @@ CACHE_SECONDS = 60 * 60
 STALE_SECONDS = 2 * 60 * 60
 ERROR_RETRY_SECONDS = 60
 REQUEST_TIMEOUT_SECONDS = 4
-_cache: dict[str, tuple[float, list[dict]]] = {}
-_retry_after: dict[str, float] = {}
+_cache: dict[tuple[str, str], tuple[float, list[dict]]] = {}
+_retry_after: dict[tuple[str, str], float] = {}
 _cache_lock = Lock()
 _free_request_lock = Lock()
 _status_lock = Lock()
@@ -34,9 +34,42 @@ _provider_history: deque[dict] = deque(maxlen=500)
 _free_last_request = 0.0
 _gnews_last_request = 0.0
 _gnews_request_lock = Lock()
-_gnews_page_cache: dict[tuple[str, int], tuple[float, list[dict], bool]] = {}
+_gnews_page_cache: dict[tuple[str, str, int], tuple[float, list[dict], bool]] = {}
 FREENEWS_DETAIL_LIMIT = 3
-GNEWS_MAX_FEED_PAGE = 5
+# GNews allows pagination through 1,000 articles; this adapter requests 10 per page.
+GNEWS_MAX_FEED_PAGE = 100
+COUNTRIES = {
+    "BD": ("Bangladesh", "bangladesh"),
+    "US": ("United States", "unitedstates"),
+    "GB": ("United Kingdom", "unitedkingdom"),
+    "IN": ("India", "india"),
+    "PK": ("Pakistan", "pakistan"),
+    "CA": ("Canada", "canada"),
+    "AU": ("Australia", "australia"),
+    "NZ": ("New Zealand", "newzealand"),
+    "SG": ("Singapore", "singapore"),
+    "ZA": ("South Africa", "southafrica"),
+    "NG": ("Nigeria", "nigeria"),
+    "KE": ("Kenya", "kenya"),
+    "IE": ("Ireland", "ireland"),
+    "AE": ("United Arab Emirates", "unitedarabemirates"),
+    "FR": ("France", "france"),
+    "DE": ("Germany", "germany"),
+    "IT": ("Italy", "italy"),
+    "ES": ("Spain", "spain"),
+    "JP": ("Japan", "japan"),
+    "BR": ("Brazil", "brazil"),
+    "MY": ("Malaysia", "malaysia"),
+    "PH": ("Philippines", "philippines"),
+    "ID": ("Indonesia", "indonesia"),
+    "TH": ("Thailand", "thailand"),
+    "EG": ("Egypt", "egypt"),
+    "SA": ("Saudi Arabia", "saudiarabia"),
+    "UA": ("Ukraine", "ukraine"),
+    "IL": ("Israel", "israel"),
+    "KR": ("South Korea", "southkorea"),
+    "MX": ("Mexico", "mexico"),
+}
 RSS_FEEDS = {
     category: tuple(dict.fromkeys(
         value.strip() for value in os.getenv(f"NEWS_RSS_{category.upper()}", "").split(",") if value.strip()
@@ -57,31 +90,33 @@ _CATEGORIES = {
 _TONES = {"general": "amber", "world": "amber", "business": "gold", "technology": "violet", "science": "indigo", "health": "rose", "sports": "green", "entertainment": "rose"}
 
 
-def fetch_headlines(category: str, *, force_refresh: bool = False) -> tuple[list[dict], str]:
+def fetch_headlines(category: str, *, country: str = "", force_refresh: bool = False) -> tuple[list[dict], str]:
     """Return normalized headlines and a source state without exposing API errors."""
     category = category if category in _CATEGORIES else "general"
+    country = country.upper()
+    cache_key = (category, country)
     if force_refresh:
         with _cache_lock:
-            for key in [key for key in _gnews_page_cache if key[0] == category]:
+            for key in [key for key in _gnews_page_cache if key[:2] == cache_key]:
                 del _gnews_page_cache[key]
     now = time.monotonic()
     with _cache_lock:
-        cached = _cache.get(category)
+        cached = _cache.get(cache_key)
         if cached and not force_refresh and now - cached[0] < CACHE_SECONDS:
             return [dict(article) for article in cached[1]], "live"
-        if _retry_after.get(category, 0) > now:
+        if _retry_after.get(cache_key, 0) > now:
             if cached and now - cached[0] < STALE_SECONDS:
                 return [dict(article) for article in cached[1]], "stale"
             return [], "unavailable"
         try:
-            articles = _request_sources(category)
+            articles = _request_sources(category, country)
         except (OSError, ValueError, NewsSourceError):
             articles = []
         if articles:
-            _cache[category] = (time.monotonic(), articles)
-            _retry_after.pop(category, None)
+            _cache[cache_key] = (time.monotonic(), articles)
+            _retry_after.pop(cache_key, None)
             return [dict(article) for article in articles], "live"
-        _retry_after[category] = time.monotonic() + ERROR_RETRY_SECONDS
+        _retry_after[cache_key] = time.monotonic() + ERROR_RETRY_SECONDS
         if cached and time.monotonic() - cached[0] < STALE_SECONDS:
             return [dict(article) for article in cached[1]], "stale"
         return [], "unavailable"
@@ -91,12 +126,13 @@ def can_fetch_gnews_page(page: int) -> bool:
     return bool(API_KEY) and 2 <= page <= GNEWS_MAX_FEED_PAGE
 
 
-def fetch_gnews_page(category: str, page: int) -> tuple[list[dict], bool]:
+def fetch_gnews_page(category: str, page: int, country: str = "") -> tuple[list[dict], bool]:
     """Fetch one cached GNews page for scroll continuation, respecting its free-plan rate."""
     category = category if category in _CATEGORIES else "general"
+    country = country.upper()
     if not can_fetch_gnews_page(page):
         return [], False
-    key = (category, page)
+    key = (category, country, page)
     now = time.monotonic()
     with _cache_lock:
         cached = _gnews_page_cache.get(key)
@@ -105,7 +141,7 @@ def fetch_gnews_page(category: str, page: int) -> tuple[list[dict], bool]:
 
     started = time.perf_counter()
     try:
-        articles = _request_headlines(category, page=page)
+        articles = _request_headlines(category, page=page, country=country)
     except NewsSourceError:
         with _status_lock:
             _provider_history.appendleft({
@@ -128,16 +164,18 @@ def fetch_gnews_page(category: str, page: int) -> tuple[list[dict], bool]:
     return [dict(article) for article in articles], has_more
 
 
-def _request_sources(category: str) -> list[dict]:
+def _request_sources(category: str, country: str = "") -> list[dict]:
     """Fetch configured sources concurrently, preferring FreeNewsApi when keyed."""
     tasks = []
     if FREENEWSAPI_KEY:
-        tasks.append(("FreeNewsApi.io", lambda: _request_freenews(category)))
+        tasks.append(("FreeNewsApi.io", lambda: _request_freenews(category, country)))
     if API_KEY:
-        tasks.append(("GNews", lambda: _request_headlines(category)))
-    tasks.append(("GDELT", lambda: _request_gdelt(category)))
-    tasks.extend(("RSS", lambda feed_url=feed_url: _request_rss(feed_url, category))
-                 for feed_url in RSS_FEEDS[category])
+        tasks.append(("GNews", lambda: _request_headlines(category, country=country)))
+    tasks.append(("GDELT", lambda: _request_gdelt(category, country)))
+    # User-configured RSS feeds have no standard country filter, so omit them for country-focused feeds.
+    if not country:
+        tasks.extend(("RSS", lambda feed_url=feed_url: _request_rss(feed_url, category))
+                     for feed_url in RSS_FEEDS[category])
 
     def fetch(provider: str, request) -> list[dict]:
         started = time.perf_counter()
@@ -209,7 +247,7 @@ def get_source_status() -> dict:
     return {"providers": providers, "recent_checks": history[:50], "history_scope": "Recent checks held in this API process; reset on restart."}
 
 
-def _request_gdelt(category: str) -> list[dict]:
+def _request_gdelt(category: str, country: str = "") -> list[dict]:
     terms = {
         "general": '(world OR politics OR business OR technology OR science OR health OR sports OR entertainment)',
         "world": '(world OR politics OR government OR election OR diplomacy)',
@@ -220,8 +258,9 @@ def _request_gdelt(category: str) -> list[dict]:
         "sports": '(sports OR football OR soccer OR cricket OR tennis OR basketball)',
         "entertainment": '(entertainment OR film OR movie OR music OR celebrities OR culture)',
     }[category]
+    source_country = f" sourcecountry:{COUNTRIES[country][1]}" if country in COUNTRIES else ""
     query = urlencode({
-        "query": f"{terms} sourcelang:english",
+        "query": f"{terms}{source_country} sourcelang:english",
         "mode": "ArtList",
         "format": "json",
         "maxrecords": 10,
@@ -395,8 +434,11 @@ class NewsSourceError(Exception):
     pass
 
 
-def _request_headlines(category: str, page: int = 1) -> list[dict]:
-    query = urlencode({"category": category, "lang": "en", "max": 10, "page": page, "apikey": API_KEY})
+def _request_headlines(category: str, page: int = 1, country: str = "") -> list[dict]:
+    params = {"category": category, "lang": "en", "max": 10, "page": page, "apikey": API_KEY}
+    if country in COUNTRIES:
+        params["country"] = country.lower()
+    query = urlencode(params)
     request = Request(
         f"https://gnews.io/api/v4/top-headlines?{query}",
         headers={"Accept": "application/json", "User-Agent": "NewsRank/0.1"},
@@ -420,10 +462,12 @@ def _request_headlines(category: str, page: int = 1) -> list[dict]:
     return _normalize_articles(payload["articles"], category)
 
 
-def _request_freenews(category: str) -> list[dict]:
+def _request_freenews(category: str, country: str = "") -> list[dict]:
     filters = {"language": "en", "order_by": "recent"}
     if category != "general":
         filters["topic"] = category
+    if country in COUNTRIES:
+        filters["country"] = country
     listing = _freenews_request("/v1/news", filters)
     items = listing.get("data") if isinstance(listing, dict) else None
     if not isinstance(items, list):

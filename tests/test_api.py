@@ -1,6 +1,7 @@
 from newsrank import api
 from uuid import uuid4
 from fastapi import HTTPException
+import pytest
 
 
 def test_demo_profiles_have_distinct_feeds_and_new_reader_falls_back(tmp_path, monkeypatch):
@@ -10,7 +11,7 @@ def test_demo_profiles_have_distinct_feeds_and_new_reader_falls_back(tmp_path, m
     monkeypatch.setattr(recommender, "MODEL_PATH", tmp_path / "missing-ranker.txt")
     monkeypatch.setattr(recommender, "MODEL_MANIFEST_PATH", tmp_path / "missing-manifest.json")
     recommender._load_ranker.cache_clear()
-    monkeypatch.setattr(api, "fetch_headlines", lambda _category, force_refresh=False: ([], "demo"))
+    monkeypatch.setattr(api, "fetch_headlines", lambda _category, *, country="", force_refresh=False: ([], "demo"))
     api.initialize_db()
     technology = api.feed(profile_id="technology", tab="for-you", limit=10)
     sports = api.feed(profile_id="sports", tab="for-you", limit=10)
@@ -33,7 +34,7 @@ def test_live_headlines_keep_attribution_and_persist_click_interest(tmp_path, mo
         "byline": "Example News", "minutes": 0, "tone": "violet", "source_name": "Example News",
         "url": "https://example.org/article", "published_at": "2026-11-28T10:00:00Z", "provider_rank": 0,
     }
-    monkeypatch.setattr(api, "fetch_headlines", lambda _category, force_refresh=False: ([story], "live"))
+    monkeypatch.setattr(api, "fetch_headlines", lambda _category, *, country="", force_refresh=False: ([story], "live"))
     api.initialize_db()
 
     first = api.feed(profile_id="new", tab="for-you", limit=10)
@@ -55,7 +56,7 @@ def test_results_endpoint_distinguishes_missing_output_from_error(tmp_path, monk
 
 def test_provider_failure_is_reported_with_sample_fallback(tmp_path, monkeypatch):
     monkeypatch.setattr(api, "DB_PATH", tmp_path / "unavailable.sqlite")
-    monkeypatch.setattr(api, "fetch_headlines", lambda _category, force_refresh=False: ([], "unavailable"))
+    monkeypatch.setattr(api, "fetch_headlines", lambda _category, *, country="", force_refresh=False: ([], "unavailable"))
     api.initialize_db()
 
     feed = api.feed(profile_id="new", tab="for-you", limit=10)
@@ -69,8 +70,8 @@ def test_feed_refresh_is_forwarded_to_provider_cache_bypass(tmp_path, monkeypatc
     monkeypatch.setattr(api, "DB_PATH", tmp_path / "refresh.sqlite")
     calls = []
 
-    def fetch_headlines(category, *, force_refresh=False):
-        calls.append((category, force_refresh))
+    def fetch_headlines(category, *, country="", force_refresh=False):
+        calls.append((category, country, force_refresh))
         return [], "demo"
 
     monkeypatch.setattr(api, "fetch_headlines", fetch_headlines)
@@ -78,7 +79,49 @@ def test_feed_refresh_is_forwarded_to_provider_cache_bypass(tmp_path, monkeypatc
 
     api.feed(profile_id="new", category="sports", refresh=True)
 
-    assert calls == [("sports", True)]
+    assert calls == [("sports", "", True)]
+
+
+def test_country_selection_is_forwarded_and_never_uses_unfiltered_samples(tmp_path, monkeypatch):
+    monkeypatch.setattr(api, "DB_PATH", tmp_path / "country.sqlite")
+    calls = []
+    monkeypatch.setattr(api, "fetch_headlines", lambda category, *, country="", force_refresh=False: calls.append((category, country)) or ([], "unavailable"))
+    api.initialize_db()
+
+    feed = api.feed(profile_id="new", category="all", country="bd")
+
+    assert calls == [("general", "BD")]
+    assert feed["country"] == "BD"
+    assert feed["articles"] == []
+    assert feed["source_mode"] == "unavailable"
+    assert "Bangladesh" in feed["source_message"]
+
+
+def test_unknown_country_code_is_rejected():
+    with pytest.raises(HTTPException, match="Unsupported country selection"):
+        api.feed(profile_id="new", country="XX")
+
+
+def test_gnews_scroll_continues_past_page_five(tmp_path, monkeypatch):
+    monkeypatch.setattr(api, "DB_PATH", tmp_path / "deep-pages.sqlite")
+    def stories(prefix):
+        return [{"id": f"{prefix}-{index}", "title": f"{prefix} story {index}", "category": "World",
+                 "url": f"https://publisher.example/{prefix}-{index}", "source_name": "Publisher",
+                 "provider_name": "GNews", "provider_rank": index} for index in range(10)]
+    monkeypatch.setattr(api, "fetch_headlines", lambda _category, *, country="", force_refresh=False: (stories("page-1"), "live"))
+    monkeypatch.setattr(api, "can_fetch_gnews_page", lambda page: 2 <= page <= 100)
+    page_calls = []
+    monkeypatch.setattr(api, "fetch_gnews_page", lambda category, page, country="": page_calls.append((page, country)) or (stories(f"page-{page}"), True))
+    api.initialize_db()
+
+    current = api.feed(profile_id="new", category="all", country="BD", limit=10)
+    for page in range(2, 8):
+        current = api.feed(profile_id="new", category="all", country="BD", limit=10, cursor=current["next_cursor"])
+        assert len(current["articles"]) == 10
+        assert current["has_more"] is True
+
+    assert page_calls == [(page, "BD") for page in range(2, 8)]
+    assert current["country"] == "BD"
 
 
 def test_feed_cursor_paginates_one_ranked_snapshot_without_refetching(tmp_path, monkeypatch):
@@ -89,7 +132,7 @@ def test_feed_cursor_paginates_one_ranked_snapshot_without_refetching(tmp_path, 
         for index in range(3)
     ]
     source_calls = []
-    monkeypatch.setattr(api, "fetch_headlines", lambda _category, force_refresh=False: source_calls.append(True) or (stories, "live"))
+    monkeypatch.setattr(api, "fetch_headlines", lambda _category, *, country="", force_refresh=False: source_calls.append(True) or (stories, "live"))
     api.initialize_db()
 
     first = api.feed(profile_id="new", category="all", limit=2)
@@ -125,9 +168,9 @@ def test_feed_cursor_fetches_gnews_page_only_after_snapshot_is_exhausted(tmp_pat
     ]
     fetch_calls = []
     page_calls = []
-    monkeypatch.setattr(api, "fetch_headlines", lambda _category, force_refresh=False: fetch_calls.append(True) or (first_page, "live"))
-    monkeypatch.setattr(api, "can_fetch_gnews_page", lambda page: 2 <= page <= 5)
-    monkeypatch.setattr(api, "fetch_gnews_page", lambda category, page: page_calls.append((category, page)) or (next_page, False))
+    monkeypatch.setattr(api, "fetch_headlines", lambda _category, *, country="", force_refresh=False: fetch_calls.append(True) or (first_page, "live"))
+    monkeypatch.setattr(api, "can_fetch_gnews_page", lambda page: 2 <= page <= 100)
+    monkeypatch.setattr(api, "fetch_gnews_page", lambda category, page, country="": page_calls.append((category, page, country)) or (next_page, False))
     api.initialize_db()
 
     hidden_ids = ",".join(story["id"] for story in first_page)
@@ -140,14 +183,14 @@ def test_feed_cursor_fetches_gnews_page_only_after_snapshot_is_exhausted(tmp_pat
     assert [story["id"] for story in second["articles"]] == [story["id"] for story in next_page]
     assert second["has_more"] is False
     assert fetch_calls == [True]
-    assert page_calls == [("general", 2)]
+    assert page_calls == [("general", 2, "")]
 
 
 def test_impression_events_are_idempotent_and_distinguish_preview_from_publisher_click(tmp_path, monkeypatch):
     monkeypatch.setattr(api, "DB_PATH", tmp_path / "events.sqlite")
     story = {"id": "live-event-story", "title": "A permitted publisher headline", "category": "Technology",
              "url": "https://example.org/story", "source_name": "Example News", "provider_rank": 0}
-    monkeypatch.setattr(api, "fetch_headlines", lambda _category, force_refresh=False: ([story], "live"))
+    monkeypatch.setattr(api, "fetch_headlines", lambda _category, *, country="", force_refresh=False: ([story], "live"))
     api.initialize_db()
 
     feed = api.feed(profile_id="new", tab="for-you", limit=10)
@@ -195,7 +238,7 @@ def test_health_checks_the_artifact_loader_instead_of_file_presence(tmp_path, mo
 
 def test_sample_story_cannot_record_a_publisher_click(tmp_path, monkeypatch):
     monkeypatch.setattr(api, "DB_PATH", tmp_path / "demo-event.sqlite")
-    monkeypatch.setattr(api, "fetch_headlines", lambda _category, force_refresh=False: ([], "demo"))
+    monkeypatch.setattr(api, "fetch_headlines", lambda _category, *, country="", force_refresh=False: ([], "demo"))
     api.initialize_db()
     feed = api.feed(profile_id="new", category="all", limit=10)
     event = api.EventRequest(event_id=uuid4(), impression_id=feed["impression_id"], profile_id="new",
@@ -211,7 +254,7 @@ def test_sample_story_cannot_record_a_publisher_click(tmp_path, monkeypatch):
 
 def test_history_endpoint_clears_preview_and_legacy_events_without_reseeding(tmp_path, monkeypatch):
     monkeypatch.setattr(api, "DB_PATH", tmp_path / "history.sqlite")
-    monkeypatch.setattr(api, "fetch_headlines", lambda _category, force_refresh=False: ([], "demo"))
+    monkeypatch.setattr(api, "fetch_headlines", lambda _category, *, country="", force_refresh=False: ([], "demo"))
     api.initialize_db()
 
     feed = api.feed(profile_id="new", category="all", limit=10)
@@ -236,7 +279,7 @@ def test_history_endpoint_clears_preview_and_legacy_events_without_reseeding(tmp
 
 def test_viewport_exposure_is_deduplicated_and_separate_from_reading_history(tmp_path, monkeypatch):
     monkeypatch.setattr(api, "DB_PATH", tmp_path / "exposures.sqlite")
-    monkeypatch.setattr(api, "fetch_headlines", lambda _category, force_refresh=False: ([], "demo"))
+    monkeypatch.setattr(api, "fetch_headlines", lambda _category, *, country="", force_refresh=False: ([], "demo"))
     api.initialize_db()
     feed = api.feed(profile_id="new", category="all", limit=10)
     fields = {"impression_id": feed["impression_id"], "profile_id": "new", "article_id": feed["articles"][0]["id"]}
@@ -272,7 +315,7 @@ def test_live_feed_applies_topic_preferences_and_hidden_ids(tmp_path, monkeypatc
         {"id": "world-story", "title": "World story", "category": "World", "provider_rank": 3, "url": "https://example.org/world"},
         {"id": "business-story", "title": "Business story", "category": "Business", "provider_rank": 4, "url": "https://example.org/business"},
     ]
-    monkeypatch.setattr(api, "fetch_headlines", lambda _category, force_refresh=False: (candidates, "live"))
+    monkeypatch.setattr(api, "fetch_headlines", lambda _category, *, country="", force_refresh=False: (candidates, "live"))
     api.initialize_db()
 
     feed = api.feed(profile_id="new", category="all", limit=10, preferred_topics="sports,not-a-category", hidden_ids="hidden-sports,nonexistent-id")
@@ -295,7 +338,7 @@ def test_live_heuristic_returns_feature_diagnostics_for_ranking_inspector(tmp_pa
         {"id": "live-tech", "title": "Technology research advances chips", "category": "Technology", "provider_rank": 0, "url": "https://example.org/tech"},
         {"id": "live-sports", "title": "Sports team wins championship", "category": "Sports", "provider_rank": 1, "url": "https://example.org/sports"},
     ]
-    monkeypatch.setattr(api, "fetch_headlines", lambda _category, force_refresh=False: (candidates, "live"))
+    monkeypatch.setattr(api, "fetch_headlines", lambda _category, *, country="", force_refresh=False: (candidates, "live"))
     api.initialize_db()
 
     feed = api.feed(profile_id="technology", category="technology", limit=10)
