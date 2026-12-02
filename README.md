@@ -50,6 +50,8 @@ python -m pip install -e .
 uvicorn newsrank.api:app --reload --app-dir src --port 8001 --env-file .env
 ```
 
+The frontend defaults to port `5174`. If another local app already uses that port, set `$env:NEWSRANK_CORS_ORIGINS="http://127.0.0.1:5175"` in the API PowerShell before starting Uvicorn, then run `npm run dev -- --port 5175` in the frontend folder. Extra origins are explicit and are not saved to `.env`.
+
 Keep `.env` local; it is ignored by Git. The frontend never receives provider keys. Cards show publisher images when a source supplies a secure image URL, and use NewsRank artwork as a fallback; all cards show publisher/date and link to the original story. NewsRank does not verify claims in linked stories. FreeNewsApi.io does not guarantee freshness or uptime, and its terms leave article and image rights with publishers; attribution is recommended and full-article republication is prohibited. Keep this a local demo and review provider and publisher terms before public deployment.
 
 ### Frontend

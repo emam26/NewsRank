@@ -41,7 +41,9 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="NewsRank API", version="0.1.0", lifespan=lifespan)
-app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:5174", "http://127.0.0.1:5174"], allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
+cors_origins = {"http://localhost:5174", "http://127.0.0.1:5174"}
+cors_origins.update(origin.strip() for origin in os.getenv("NEWSRANK_CORS_ORIGINS", "").split(",") if origin.strip())
+app.add_middleware(CORSMiddleware, allow_origins=sorted(cors_origins), allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
 
 
 def connect() -> sqlite3.Connection:
