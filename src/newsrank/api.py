@@ -414,7 +414,7 @@ def feed(
         if profile is None:
             raise HTTPException(status_code=404, detail="Profile not found")
         legacy_rows = db.execute("SELECT article_id, article_data, clicked_at AS happened_at FROM clicks WHERE profile_id=? ORDER BY id DESC LIMIT 100", (profile_id,)).fetchall()
-        event_rows = db.execute("SELECT article_id, article_data, created_at AS happened_at FROM events WHERE profile_id=? AND event_type IN ('preview_open', 'publisher_click') ORDER BY created_at DESC LIMIT 100", (profile_id,)).fetchall()
+        event_rows = db.execute("SELECT e.article_id, e.article_data, e.created_at AS happened_at FROM events e JOIN impressions i ON i.id=e.impression_id WHERE e.profile_id=? AND e.event_type IN ('preview_open', 'publisher_click') AND i.surface IN ('for_you', 'headlines') ORDER BY e.created_at DESC LIMIT 100", (profile_id,)).fetchall()
         rows = sorted([*legacy_rows, *event_rows], key=lambda row: row["happened_at"], reverse=True)[:100]
 
     excluded_ids = {article_id.strip() for article_id in hidden_ids.split(",")[:100] if article_id.strip()}

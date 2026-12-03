@@ -784,3 +784,7 @@ def test_search_engagement_is_separate_from_recommendation_funnel(tmp_path, monk
         "publisher_clicked_items": 0, "feedback_action_counts": {"save": 0, "unsave": 0, "hide": 1, "unhide": 0},
         "exposure_rate": 1.0,
     }
+
+    next_feed = api.feed(profile_id="new", category="all", limit=5)
+    assert next_feed["history_count"] == 1
+    assert next_feed["ranking_mode"] == "content_heuristic"

@@ -113,7 +113,7 @@ function importedPreferences(value: Record<string, unknown>): Preferences {
   const validCountries = new Set<string>(countryOptions.map(([code]) => code))
   const validTopics = new Set<string>(categories.slice(1))
   const list = (item: unknown) => Array.isArray(item) ? item.filter((entry): entry is string => typeof entry === 'string').slice(0, 8) : []
-  const topics = Array.isArray(value.topics) ? value.topics.filter((topic): topic is string => typeof topic === 'string' && validTopics.has(topic)) : ['technology']
+  const topics = Array.isArray(value.topics) ? value.topics.filter((topic): topic is string => typeof topic === 'string' && validTopics.has(topic)) : []
   const diversity = value.diversity === 'focused' || value.diversity === 'broad' || value.diversity === 'balanced' ? value.diversity : 'focused'
   return {
     personalized: value.personalized !== false,
@@ -187,7 +187,7 @@ export default function App() {
   const feedRef = useRef<Feed | null>(null)
   const previousRoute = useRef('reader-feed')
 
-  const preferences = preferencesByProfile[profileId] || { personalized: true, topics: ['technology'], country: '' }
+  const preferences = preferencesByProfile[profileId] || { personalized: true, topics: [], country: '' }
   const saved = savedByProfile[profileId] || []
   const hidden = hiddenByProfile[profileId] || []
   const savedSearches = savedSearchesByProfile[profileId] || []
@@ -213,7 +213,9 @@ export default function App() {
       for (const phrase of preferencesByProfile[profileId]?.mutedKeywords || []) params.append('muted_title_phrases', phrase)
       params.set('category_spread', apiTab === 'for-you' ? preferencesByProfile[profileId]?.diversity || 'focused' : 'focused')
       if (forceRefresh) params.set('refresh', 'true')
-      const preferredTopics = apiTab === 'for-you' ? (preferencesByProfile[profileId]?.topics || ['technology']) : []
+      const preferredTopics = apiTab === 'for-you'
+        ? [...new Set([...(preferencesByProfile[profileId]?.topics || []), ...(followedTopicsByProfile[profileId] || [])])]
+        : []
       if (preferredTopics.length) params.set('preferred_topics', preferredTopics.join(','))
       const hiddenIds = hiddenByProfile[profileId] || []
       if (hiddenIds.length) params.set('hidden_ids', hiddenIds.join(','))
@@ -239,7 +241,7 @@ export default function App() {
         else setError('The NewsRank API is not responding. Start the backend and try again.')
       }
     } finally { if (requestId === requestCount.current) { setBusy(false); setRefreshingFeed(false) } }
-  }, [profileId, tab, category, preferencesByProfile, hiddenByProfile])
+  }, [profileId, tab, category, preferencesByProfile, followedTopicsByProfile, hiddenByProfile])
 
   const loadMore = useCallback(async () => {
     const currentFeed = feedRef.current
@@ -253,7 +255,9 @@ export default function App() {
       for (const publisher of preferencesByProfile[profileId]?.mutedPublishers || []) params.append('muted_publishers', publisher)
       for (const phrase of preferencesByProfile[profileId]?.mutedKeywords || []) params.append('muted_title_phrases', phrase)
       params.set('category_spread', apiTab === 'for-you' ? preferencesByProfile[profileId]?.diversity || 'focused' : 'focused')
-      const preferredTopics = apiTab === 'for-you' ? (preferencesByProfile[profileId]?.topics || ['technology']) : []
+      const preferredTopics = apiTab === 'for-you'
+        ? [...new Set([...(preferencesByProfile[profileId]?.topics || []), ...(followedTopicsByProfile[profileId] || [])])]
+        : []
       if (preferredTopics.length) params.set('preferred_topics', preferredTopics.join(','))
       const hiddenIds = hiddenByProfile[profileId] || []
       if (hiddenIds.length) params.set('hidden_ids', hiddenIds.join(','))
@@ -275,7 +279,7 @@ export default function App() {
     } finally {
       if (requestId === requestCount.current) { loadingMoreRef.current = false; setLoadingMore(false) }
     }
-  }, [profileId, tab, category, preferencesByProfile, hiddenByProfile])
+  }, [profileId, tab, category, preferencesByProfile, followedTopicsByProfile, hiddenByProfile])
 
   const loadHistory = useCallback(async () => {
     setHistoryStatus('loading')
@@ -333,7 +337,7 @@ export default function App() {
   }, [routeKey])
 
   function updatePreferences(patch: Partial<Preferences>) {
-    setPreferencesByProfile((current) => ({ ...current, [profileId]: { ...(current[profileId] || { personalized: true, topics: ['technology'], mutedPublishers: [], mutedKeywords: [], diversity: 'focused' }), ...patch } }))
+    setPreferencesByProfile((current) => ({ ...current, [profileId]: { ...(current[profileId] || { personalized: true, topics: [], mutedPublishers: [], mutedKeywords: [], diversity: 'focused' }), ...patch } }))
   }
   function setRoute(next: ReaderPage) { setWorkspace('reader'); setReaderPage(next); setNotice('') }
   async function performSearch(query = searchQuery, country = preferences.country || '', timespan = searchTimespan, forceRefresh = false) {
@@ -722,7 +726,7 @@ function LibraryPage({ headingRef, libraryTab, setLibraryTab, saved, history, hi
   onToggleFollow: (topic: string) => void; onRemoveSearch: (id: string) => void; onExploreTopic: (topic: string) => void; onRunSearch: (search: SavedSearch) => void
   onOpen: (story: Story, impressionId?: string) => void; onSave: (story: Story) => void; setRoute: (page: ReaderPage) => void
 }) {
-  const empty = libraryTab === 'saved' ? saved.length === 0 : libraryTab === 'history' ? historyStatus === 'ready' && history.length === 0 : !followedTopics.length && !savedSearches.length
+  const empty = libraryTab === 'saved' ? saved.length === 0 : libraryTab === 'history' ? historyStatus === 'ready' && history.length === 0 : false
   return <>
     <section className="page-heading library-heading"><div className="eyebrow">YOUR READING SPACE</div><h1 ref={headingRef} tabIndex={-1}>My library</h1><p>Keep track of saved stories, local preview activity, topics, and searches.</p></section>
     <div className="library-grid"><main className="library-main"><div className="library-toolbar"><div className="segmented"><button className={libraryTab === 'saved' ? 'active' : ''} onClick={() => setLibraryTab('saved')}>Saved ({saved.length})</button><button className={libraryTab === 'history' ? 'active' : ''} onClick={() => setLibraryTab('history')}>History ({historyCount})</button><button className={libraryTab === 'following' ? 'active' : ''} onClick={() => setLibraryTab('following')}>Following ({followedTopics.length + savedSearches.length})</button></div><span className="local-label">LOCAL DEMO</span></div>
@@ -731,8 +735,8 @@ function LibraryPage({ headingRef, libraryTab, setLibraryTab, saved, history, hi
       {empty && <div className="library-empty"><span className="empty-icon"><Bookmark size={19} /></span><strong>{libraryTab === 'saved' ? 'No saved stories yet' : libraryTab === 'history' ? 'No recent activity yet' : 'Nothing followed yet'}</strong><p>{libraryTab === 'saved' ? 'Save stories you want to revisit.' : libraryTab === 'history' ? 'Preview openings and publisher clicks appear here. They are not proof of reading.' : 'Follow topics from here or save a search to keep it in this browser.'}</p><button className="button primary" onClick={() => setRoute(libraryTab === 'following' ? 'search' : 'feed')}>{libraryTab === 'following' ? 'Search news' : 'Explore your feed'}</button></div>}
       {!empty && libraryTab === 'saved' && <div className="library-list">{saved.map((story) => <StoryRow key={story.id} story={story} saved onOpen={() => onOpen(story, story.impression_id)} onSave={() => onSave(story)} />)}</div>}
       {!empty && libraryTab === 'history' && historyStatus === 'ready' && <div className="history-list">{history.map((entry, index) => <button className="history-item" key={`${entry.happened_at}-${index}`} onClick={() => onOpen(entry.article, entry.impression_id || undefined)}><span className="history-type"><Clock3 size={14} />{eventLabel(entry.event_type)}</span><strong>{entry.article.title || entry.article.id}</strong><span>{entry.article.category || 'Story'} · {formatDateTime(entry.happened_at)}</span></button>)}</div>}
-      {!empty && libraryTab === 'following' && <div className="following-layout">
-        <section className="preferences-card"><h2>Topics <span className="local-label">LOCAL ONLY</span></h2><p className="following-note">Choose topics to keep on this profile. Explore opens publisher headlines filtered to that category.</p><div className="topic-chips">{categories.slice(1).map((topic) => <button key={topic} className={followedTopics.includes(topic) ? 'selected' : ''} aria-pressed={followedTopics.includes(topic)} onClick={() => onToggleFollow(topic)}>{followedTopics.includes(topic) ? 'Following · ' : 'Follow · '}{capitalize(topic)}</button>)}</div>
+      {libraryTab === 'following' && <div className="following-layout">
+        <section className="preferences-card"><h2>Topics <span className="local-label">LOCAL ONLY</span></h2><p className="following-note">Followed topics get a small boost in For You. Explore opens publisher headlines filtered to that category.</p><div className="topic-chips">{categories.slice(1).map((topic) => <button key={topic} className={followedTopics.includes(topic) ? 'selected' : ''} aria-pressed={followedTopics.includes(topic)} onClick={() => onToggleFollow(topic)}>{followedTopics.includes(topic) ? 'Following · ' : 'Follow · '}{capitalize(topic)}</button>)}</div>
           {followedTopics.length > 0 && <div className="following-topics">{followedTopics.map((topic) => <div className="following-item" key={topic}><strong>{capitalize(topic)}</strong><button className="button secondary" onClick={() => onExploreTopic(topic)}>Explore headlines</button></div>)}</div>}
         </section>
         <section className="preferences-card"><h2>Saved searches <span className="local-label">NO ALERTS</span></h2><p className="following-note">Saved search settings stay in this browser. They do not run in the background or send notifications.</p>
@@ -760,7 +764,7 @@ function PreferencesPage({ headingRef, profile, profileId, setProfileId, profile
       <div className="preference-row"><div><strong>Personalized ordering</strong><p>Use local interaction history for For You ordering. Live headlines without matching history keep provider order.</p></div><button role="switch" aria-checked={preferences.personalized} className={`switch ${preferences.personalized ? 'on' : ''}`} onClick={() => updatePreferences({ personalized: !preferences.personalized })}><span /></button></div>
       <div className="preference-row"><div><strong>Topic spread</strong><p>For You only. Headlines keep their provider order; this changes no model features or scores.</p></div><select aria-label="Topic spread" value={preferences.diversity || 'focused'} onChange={(event) => updatePreferences({ diversity: event.target.value as Preferences['diversity'] })}><option value="focused">Focused</option><option value="balanced">Balanced</option><option value="broad">Broaden topics</option></select></div>
       <div className="preference-row"><div><strong>Reader profile</strong><p>Switch between seeded demonstration profiles.</p></div><select value={profileId} onChange={(event) => setProfileId(event.target.value)}>{profiles.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select></div>
-      <div className="topic-preferences"><strong>Topic preferences</strong><p>For You gives selected topics a small local ranking boost. This explicit preference is separate from model training and offline MIND results.</p><div className="topic-chips">{categories.slice(1).map((topic) => <button key={topic} className={preferences.topics.includes(topic) ? 'selected' : ''} aria-pressed={preferences.topics.includes(topic)} onClick={() => { const topics = preferences.topics.includes(topic) ? preferences.topics.filter((item) => item !== topic) : [...preferences.topics, topic]; updatePreferences({ topics }) }}>{capitalize(topic)}</button>)}</div></div>
+      <div className="topic-preferences"><strong>Topic preferences</strong><p>For You gives selected and followed topics a small local ranking boost. This explicit preference is separate from model training and offline MIND results.</p><div className="topic-chips">{categories.slice(1).map((topic) => <button key={topic} className={preferences.topics.includes(topic) ? 'selected' : ''} aria-pressed={preferences.topics.includes(topic)} onClick={() => { const topics = preferences.topics.includes(topic) ? preferences.topics.filter((item) => item !== topic) : [...preferences.topics, topic]; updatePreferences({ topics }) }}>{capitalize(topic)}</button>)}</div></div>
       <p className="profile-description">Current profile: {profile?.description || 'Demo profile'}.</p>
     </section><section className="preferences-card"><h2>Privacy & local activity <ShieldCheck size={18} /></h2>
       <div className="mute-controls"><label><strong>Muted publisher names or domains</strong><span>Up to 8 entries. Names match the full source label; domains match that host and subdomains.</span><input aria-label="Muted publisher names or domains" value={(preferences.mutedPublishers || []).join(', ')} onChange={(event) => updatePreferences({ mutedPublishers: parsePreferenceList(event.target.value) })} placeholder="Separate entries with commas" /></label>

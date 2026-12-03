@@ -104,7 +104,31 @@ python scripts/prepare_mind.py \
 
 This writes TSVs into that checkout's ignored `data/raw/` folders, so preparing the data in a separate Windows checkout will not populate the WSL checkout automatically.
 
-To run the model pipeline from WSL, use the same checkout and Python commands:
+In WSL, start from this checkout and install the small system dependencies used by Python virtual environments and LightGBM:
+
+```bash
+cd "/mnt/f/NewsRank — Personalized News Recommender"
+python3 --version
+sudo apt-get update
+sudo apt-get install -y python3-venv libgomp1
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+python -m pip install -e .
+```
+
+If the ZIPs are already extracted in this checkout under `data/MINDsmall_train/` and `data/MINDsmall_dev/`, use the directory options instead:
+
+```bash
+python scripts/prepare_mind.py \
+  --train-dir data/MINDsmall_train \
+  --validation-dir data/MINDsmall_dev \
+  --i-accepted-microsoft-research-terms
+```
+
+Both input modes require your own acceptance of Microsoft's terms. The script copies only `news.tsv` and `behaviors.tsv` into `data/raw/train/` and `data/raw/validation/`; it leaves the downloaded or extracted source files unchanged.
+
+After you have personally read and accepted Microsoft's terms, prepare the local TSVs and run the model pipeline:
 
 ```bash
 python3 -m venv .venv
@@ -114,6 +138,8 @@ python -m pip install -e .
 python scripts/run_pipeline.py --validate-only
 python scripts/run_pipeline.py
 ```
+
+`--validate-only` checks the prepared tables and writes processed Parquet files; it does not train a model. The second command runs training and creates the local evaluation report and ranker artifact.
 
 The LambdaRank model uses LightGBM's CPU implementation by default. MIND-small does not require GPU training; the available GPU is not used by this simple ranker.
 

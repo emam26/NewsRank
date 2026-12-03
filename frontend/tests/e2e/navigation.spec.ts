@@ -251,6 +251,19 @@ test('shows scores from the feed and actual evaluation response fields', async (
   await expect(page.getByText(/12 impressions/)).toBeVisible()
 })
 
+test('starts without an implicit topic boost and follows topics into For You', async ({ page }) => {
+  const tracking = await stubApi(page)
+  await page.goto('/')
+
+  await expect.poll(() => tracking.feedRequests.length).toBeGreaterThan(0)
+  expect(tracking.feedRequests[0].searchParams.has('preferred_topics')).toBe(false)
+
+  await page.getByRole('button', { name: 'My library' }).click()
+  await page.getByRole('button', { name: /Following/ }).click()
+  await page.getByRole('button', { name: 'Follow · Sports' }).click()
+  await expect.poll(() => tracking.feedRequests.at(-1)?.searchParams.get('preferred_topics')).toBe('sports')
+})
+
 test('sends local topic preferences and hidden stories with feed requests', async ({ page }) => {
   const tracking = await stubApi(page)
   await page.goto('/')
