@@ -12,10 +12,6 @@ node_modules/
 frontend/dist/
 frontend/test-results/
 frontend/playwright-report/
-data/raw/
-data/processed/
-data/results/
-data/*.db
-data/*.sqlite*
+data/
 artifacts/
 *.log
