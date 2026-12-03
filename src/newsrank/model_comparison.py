@@ -107,6 +107,16 @@ def _model_scores(model, name: str, group) -> np.ndarray:
     return model.predict(features)
 
 
+def _evaluate_model(model, name, groups):
+    if not groups:
+        return evaluate(groups, None)
+    matrix = np.concatenate([group["features"] for group in groups])
+    predictions = _model_scores(model, name, {"features": matrix})
+    boundaries = np.cumsum([len(group["labels"]) for group in groups[:-1]])
+    scores = iter(np.split(predictions, boundaries))
+    return evaluate(groups, lambda _: next(scores))
+
+
 def _save_model(model, name: str, folder: Path) -> Path:
     if name == "logistic_regression":
         path = folder / f"{name}.joblib"
@@ -126,10 +136,12 @@ def _score_baselines(groups) -> dict:
 
 
 def _save_json(path: Path, value) -> None:
-    path.write_text(json.dumps(value, indent=2, allow_nan=False), encoding="utf-8")
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(json.dumps(value, indent=2, allow_nan=False), encoding="utf-8")
+    temporary.replace(path)
 
 
-def _csv_rows(split_results: dict) -> list[dict]:
+def _csv_rows(split_results: dict, labels=MODEL_LABELS) -> list[dict]:
     rows = []
     for split, result in split_results.items():
         popularity = result["models"]["recent_popularity"]
@@ -137,7 +149,7 @@ def _csv_rows(split_results: dict) -> list[dict]:
             rows.append({
                 "split": split,
                 "model": name,
-                "label": MODEL_LABELS[name],
+                "label": labels[name],
                 **metrics,
                 "delta_ndcg_at_10_vs_popularity": (
                     metrics["ndcg_at_10"] - popularity["ndcg_at_10"]
@@ -151,10 +163,12 @@ def _csv_rows(split_results: dict) -> list[dict]:
     return rows
 
 
-def _save_split_outputs(run_dir: Path, split_results: dict) -> None:
+def _save_split_outputs(run_dir: Path, split_results: dict, labels=MODEL_LABELS) -> None:
     for split, content in split_results.items():
         _save_json(run_dir / f"{split}_metrics.json", {"split": split, **content})
-    pd.DataFrame(_csv_rows(split_results)).to_csv(run_dir / "comparison.csv", index=False)
+    path = run_dir / "comparison.csv.tmp"
+    pd.DataFrame(_csv_rows(split_results, labels)).to_csv(path, index=False)
+    path.replace(run_dir / "comparison.csv")
 
 
 def _fit_rounds(name: str, train_groups: list, tune_groups: list) -> tuple[object, int, float, float]:
@@ -167,14 +181,14 @@ def _fit_rounds(name: str, train_groups: list, tune_groups: list) -> tuple[objec
         start = time.perf_counter()
         candidate = _fit(name, train_groups, rounds)
         elapsed += time.perf_counter() - start
-        score = evaluate(tune_groups, lambda group: _model_scores(candidate, name, group))["ndcg_at_10"]
+        score = _evaluate_model(candidate, name, tune_groups)["ndcg_at_10"]
         score = score if score is not None else -1.0
         if best_model is None or score > best_score:
             best_model, best_rounds, best_score = candidate, rounds, score
     return best_model, best_rounds, best_score, elapsed
 
 
-def run(accepted_research_terms: bool = False) -> dict:
+def run(accepted_research_terms: bool = False, *, expanded_device: str | None = None) -> dict:
     """Run the compact comparison and persist progress and split reports locally."""
     if not accepted_research_terms:
         raise ValueError("Read and accept Microsoft's research license terms yourself before processing MIND data.")
@@ -186,6 +200,16 @@ def run(accepted_research_terms: bool = False) -> dict:
     progress = {"run_id": run_id, "status": "running", "stage": "reading data", "current_model": None,
                 "completed_models": [], "output_dir": str(run_dir)}
     _save_json(run_dir / "progress.json", progress)
+    try:
+        return _run_comparison(run_id, run_dir, model_dir, progress, expanded_device)
+    except (Exception, KeyboardInterrupt) as exc:
+        progress.update(status="interrupted" if isinstance(exc, KeyboardInterrupt) else "failed",
+                        error=str(exc) or type(exc).__name__)
+        _save_json(run_dir / "progress.json", progress)
+        raise
+
+
+def _run_comparison(run_id, run_dir, model_dir, progress, expanded_device):
     _say("Reading prepared MIND-small train and dev files")
     train_news, all_news, train, official_dev = pipeline.ingest()
     if train.empty or official_dev.empty:
@@ -201,7 +225,11 @@ def run(accepted_research_terms: bool = False) -> dict:
     _say("Building point-in-time features once for all models")
     progress["stage"] = "building point-in-time features"
     _save_json(run_dir / "progress.json", progress)
-    groups, retrieval, _ = pipeline.build_groups(train, official_dev, all_news)
+    extra_features = None
+    if expanded_device is not None:
+        from .experiment_features import ExperimentFeatures
+        extra_features = ExperimentFeatures(all_news, DATA / "processed" / "embeddings", expanded_device)
+    groups, retrieval, _ = pipeline.build_groups(train, official_dev, all_news, experiment_features=extra_features)
     fit_groups = [group for group in groups["train"] if pd.Timestamp(group["timestamp"]) < boundary]
     tune_groups = [group for group in groups["train"] if pd.Timestamp(group["timestamp"]) >= boundary]
     all_train_groups = groups["train"]
@@ -229,6 +257,7 @@ def run(accepted_research_terms: bool = False) -> dict:
                  "source": "MINDsmall_dev", "models": _score_baselines(test_groups)},
     }
     _save_split_outputs(run_dir, split_results)
+    progress["completed_models"] = list(split_results["train"]["models"])
 
     model_info = {
         "random_order": {"label": MODEL_LABELS["random_order"], "role": "seeded sanity check"},
@@ -251,7 +280,7 @@ def run(accepted_research_terms: bool = False) -> dict:
             tuned_model = _fit(name, fit_groups)
             validation_seconds = time.perf_counter() - start
             selected_rounds = None
-            validation_score = evaluate(tune_groups, lambda group: _model_scores(tuned_model, name, group))["ndcg_at_10"]
+            validation_score = _evaluate_model(tuned_model, name, tune_groups)["ndcg_at_10"]
         else:
             tuned_model, selected_rounds, validation_score, validation_seconds = _fit_rounds(name, fit_groups, tune_groups)
         tuned_models[name] = tuned_model
@@ -272,12 +301,9 @@ def run(accepted_research_terms: bool = False) -> dict:
             "final_fit_seconds": round(final_seconds, 3),
             "artifact": model_path.relative_to(run_dir).as_posix(),
         }
-        split_results["train"]["models"][name] = evaluate(
-            fit_groups, lambda group, fitted=tuned_model, model_name=name: _model_scores(fitted, model_name, group))
-        split_results["validation"]["models"][name] = evaluate(
-            tune_groups, lambda group, fitted=tuned_model, model_name=name: _model_scores(fitted, model_name, group))
-        split_results["test"]["models"][name] = evaluate(
-            test_groups, lambda group, fitted=final_model, model_name=name: _model_scores(fitted, model_name, group))
+        split_results["train"]["models"][name] = _evaluate_model(tuned_model, name, fit_groups)
+        split_results["validation"]["models"][name] = _evaluate_model(tuned_model, name, tune_groups)
+        split_results["test"]["models"][name] = _evaluate_model(final_model, name, test_groups)
         progress["completed_models"].append(name)
         progress["current_model"] = None
         _save_split_outputs(run_dir, split_results)
@@ -334,27 +360,37 @@ def run(accepted_research_terms: bool = False) -> dict:
         label and article_id not in train_articles
         for article_id, label in zip(group["article_ids"], group["labels"]))]
 
-    def zero_history_scores(group):
-        features = group["features"].copy()
-        features[:, 1:] = 0
-        return lambda_ranker.predict(features)
-
+    zero_history_groups = [
+        {**group, "features": group["features"] * np.asarray([1, 0, 0], dtype=np.float32)}
+        for group in test_groups
+    ]
     simulations = {
         "zero_history": {
             "label": "simulation: content-similarity and category-interest features cleared",
-            "lightgbm_lambdarank": evaluate(test_groups, zero_history_scores),
+            "lightgbm_lambdarank": _evaluate_model(lambda_ranker, "lightgbm_lambdarank", zero_history_groups),
         },
         "short_history_at_most_3": {
             "impressions": len(short_history),
-            "lightgbm_lambdarank": evaluate(short_history, lambda group: _model_scores(lambda_ranker, "lightgbm_lambdarank", group)),
+            "lightgbm_lambdarank": _evaluate_model(lambda_ranker, "lightgbm_lambdarank", short_history),
         },
         "impressions_with_at_least_one_clicked_item_unseen_in_training": {
             "impressions": len(unseen_click_groups),
             "selection_rule": "impression contains a clicked article absent from training candidates",
-            "lightgbm_lambdarank": evaluate(unseen_click_groups, lambda group: _model_scores(lambda_ranker, "lightgbm_lambdarank", group)),
+            "lightgbm_lambdarank": _evaluate_model(lambda_ranker, "lightgbm_lambdarank", unseen_click_groups),
         },
     }
     report["simulations"] = simulations
+    if expanded_device is not None:
+        from .expanded_comparison import run_additions
+        run_additions(run_dir, progress, report, split_results,
+                      fit_groups, tune_groups, all_train_groups, test_groups, all_news,
+                      tuned_models, final_models, expanded_device)
+        _save_json(run_dir / "report.json", report)
+        progress.update(status="completed", stage="complete", completed_models=list(report["model_labels"]))
+        _save_json(run_dir / "progress.json", progress)
+        _say(f"Finished. All reports and model files are in {run_dir}")
+        return {"run_id": run_id, "output_dir": str(run_dir), "models": list(report["model_labels"]),
+                "test_impressions": len(test_groups)}
     _save_json(run_dir / "report.json", report)
 
     selected_ranker = final_models["lightgbm_lambdarank"]

@@ -146,6 +146,21 @@ The batch compares seeded random order, 24-hour popularity, title similarity, th
 
 ## Reproducible evaluation
 
+### Expanded comparison in one WSL run
+
+From the project directory and the existing WSL virtual environment, install the extra experiment packages and start the batch after accepting the MIND research terms:
+
+```bash
+python -m pip install -r requirements-experiments.txt &&
+python scripts/run_expanded_comparison.py --i-accepted-microsoft-research-terms --device cuda
+```
+
+`--device cuda` checks for CUDA before loading the dataset. Use the [PyTorch installation selector](https://pytorch.org/get-started/locally/) to install a CUDA build that fits your WSL environment, or use `--device cpu`. Only MiniLM and NRMS use that device. The first MiniLM run downloads the pinned encoder and caches normalized headline embeddings in `data/processed/embeddings/`.
+
+The batch includes the original nine methods, five additional tree models, four MiniLM configurations, NRMS, and eight feature ablations. It builds features once and saves each completed model with its train, validation, and test metrics under `data/results/model_comparison/<run-id>/`. Open `comparison.csv` to compare scores, `progress.json` to check status, and `report.json` for feature names, validation windows, history cohorts, and paired nDCG@10 bootstrap intervals. The two validation windows are chronological slices of the existing tuning partition. The test split uses the previously reviewed MIND-small dev archive for exploratory comparison.
+
+NRMS runs for at most 20 epochs with patience of 5 on validation nDCG@10. The runner saves epoch metrics and the best validation checkpoint. Expanded runs keep their outputs in the run folder so they can be compared with the existing Model Studio report.
+
 With those files under `data/raw/train/` and `data/raw/validation/`:
 
 ```powershell

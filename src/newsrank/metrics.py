@@ -3,7 +3,7 @@ from __future__ import annotations
 import math
 
 import numpy as np
-from sklearn.metrics import roc_auc_score
+from scipy.stats import rankdata
 
 
 def ranking_metrics(labels, scores, article_ids) -> dict:
@@ -23,7 +23,11 @@ def ranking_metrics(labels, scores, article_ids) -> dict:
         return dcg / ideal
 
     relevant = np.flatnonzero(ranked > 0)
-    auc = float(roc_auc_score(labels, scores)) if 0 < positives < len(labels) else None
+    auc = None
+    if 0 < positives < len(labels):
+        # Average ranks give tied positive/negative pairs half credit.
+        positive_ranks = rankdata(scores)[labels == 1].sum()
+        auc = float((positive_ranks - positives * (positives + 1) / 2) / (positives * (len(labels) - positives)))
     return {
         "auc": auc,
         "mrr": 1 / (int(relevant[0]) + 1) if positives else None,
@@ -48,10 +52,13 @@ def impression_metrics(labels, scores, article_ids, k: int = 10) -> tuple[float,
 
 
 def evaluate(groups, scorer) -> dict:
-    if not groups:
+    return summarize_metrics([ranking_metrics(group["labels"], scorer(group), group["article_ids"]) for group in groups])
+
+
+def summarize_metrics(values) -> dict:
+    if not values:
         return {"impressions": 0, "positive_impressions": 0, "no_click_impressions": 0,
                 "auc_impressions": 0, "auc": None, "mrr": None, "ndcg_at_5": None, "ndcg_at_10": None}
-    values = [ranking_metrics(group["labels"], scorer(group), group["article_ids"]) for group in groups]
     positive = [value for value in values if value["ndcg_at_10"] is not None]
     auc_values = [value["auc"] for value in values if value["auc"] is not None]
     return {

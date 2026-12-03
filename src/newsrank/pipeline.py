@@ -12,6 +12,7 @@ import zipfile
 from collections import Counter, deque
 from datetime import timedelta
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 import pandas as pd
@@ -22,6 +23,9 @@ from sklearn.feature_extraction.text import HashingVectorizer
 
 from .features import FEATURE_CONTRACT, FEATURE_CONTRACT_VERSION, FEATURE_NAMES, article_text, batch_candidate_features
 from .metrics import evaluate
+
+if TYPE_CHECKING:
+    from .experiment_features import ExperimentFeatures
 
 ROOT = Path(__file__).resolve().parents[2]
 DATA = ROOT / "data"
@@ -98,7 +102,8 @@ def _retrieve(seen: set[str], history: list[str], popularity: Counter, matrix, r
     return set(popular) | set(similar)
 
 
-def build_groups(train: pd.DataFrame, validation: pd.DataFrame, all_news: pd.DataFrame):
+def build_groups(train: pd.DataFrame, validation: pd.DataFrame, all_news: pd.DataFrame,
+                 experiment_features: ExperimentFeatures | None = None):
     # Hashing has no corpus fit; online IDF below only uses strictly earlier articles.
     text_vectorizer = HashingVectorizer(stop_words="english", ngram_range=(1, 2), n_features=2**18,
                                         alternate_sign=False, binary=True, norm=None)
@@ -124,8 +129,12 @@ def build_groups(train: pd.DataFrame, validation: pd.DataFrame, all_news: pd.Dat
     valid_position = 0
     cursor = 0
     window = timedelta(hours=24)
+    if experiment_features is not None:
+        experiment_features.reset()
     while cursor < len(events):
         timestamp = events[cursor][0]
+        if experiment_features is not None:
+            experiment_features.advance(timestamp)
         while click_window and click_window[0][0] < timestamp - window:
             _, article_id = click_window.popleft()
             recent[article_id] -= 1
@@ -147,6 +156,9 @@ def build_groups(train: pd.DataFrame, validation: pd.DataFrame, all_news: pd.Dat
             ), dtype=np.float32)
             group = {"impression_id": str(row.impression_id), "user_id": str(row.user_id), "timestamp": timestamp.isoformat(), "history": history,
                      "article_ids": article_ids, "labels": np.asarray(labels, dtype=np.int8), "features": features}
+            if experiment_features is not None:
+                group.update(experiment_features.features(timestamp, article_ids, history, row_by_id, matrix,
+                                                          document_frequency, document_count))
             groups_by_split[split_name].append(group)
             built.append((split_name, group))
         for split_name, group in built:
@@ -164,7 +176,10 @@ def build_groups(train: pd.DataFrame, validation: pd.DataFrame, all_news: pd.Dat
             valid_position += 1
         clicked_now = []
         for _, group in built:
-            clicked_now.extend(_clicks(group))
+            clicked = _clicks(group)
+            clicked_now.extend(clicked)
+            if experiment_features is not None:
+                experiment_features.observe(timestamp, group["article_ids"], clicked)
             for item in group["article_ids"]:
                 if item not in seen and item in row_by_id:
                     document_frequency[matrix[row_by_id[item]].indices] += 1

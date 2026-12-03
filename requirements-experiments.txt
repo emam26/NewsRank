@@ -1,0 +1,4 @@
+-r requirements-ml.txt
+catboost>=1.2.8,<2
+sentence-transformers>=5,<6
+torch>=2.6,<3
