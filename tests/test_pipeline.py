@@ -45,6 +45,33 @@ def test_historical_features_do_not_use_same_timestamp_clicks():
     assert retrieval["eligible_fraction"] == 1.0
 
 
+def test_24_hour_popularity_includes_cutoff_then_expires():
+    start = pd.Timestamp("2019-11-15 10:00:00")
+    train = pd.DataFrame([
+        {"timestamp": start, "impression_id": "1", "user_id": "U1", "history": "",
+         "parsed_impressions": [("N1", 1), ("N2", 0)]},
+    ])
+    validation = pd.DataFrame([
+        {"timestamp": start + pd.Timedelta(hours=24), "impression_id": "2", "user_id": "U1", "history": "N1",
+         "parsed_impressions": [("N1", 0), ("N2", 1)]},
+        {"timestamp": start + pd.Timedelta(hours=24, seconds=1), "impression_id": "3", "user_id": "U1", "history": "N1 N2",
+         "parsed_impressions": [("N1", 0), ("N2", 0)]},
+    ])
+    articles = pd.DataFrame([
+        {"id": "N1", "category": "technology", "title": "AI systems learn"},
+        {"id": "N2", "category": "sports", "title": "Cricket final"},
+    ])
+
+    groups, _, _ = pipeline.build_groups(train, validation, articles)
+
+    at_cutoff = groups["validation"][0]["features"][:, 0]
+    after_cutoff = groups["validation"][1]["features"][:, 0]
+    assert at_cutoff[0] == pytest.approx(0.69314718056)
+    assert at_cutoff[1] == pytest.approx(0.0)
+    assert after_cutoff[0] == pytest.approx(0.0)
+    assert after_cutoff[1] == pytest.approx(0.69314718056)
+
+
 def test_ranking_export_writes_one_row_per_candidate(tmp_path):
     group = {
         "impression_id": "8", "user_id": "U8", "timestamp": "2019-11-16T10:00:00",

@@ -187,7 +187,7 @@ Metrics are macro-averaged by impression. nDCG and MRR omit impressions with no 
 
 The evaluation output is not committed by default. When you run it locally, the API reads it and the UI displays the actual measured MIND results. There are no placeholder benchmark scores.
 
-**Training is required** to generate the MIND score table and fitted model artifacts. Run the setup and pipeline commands above from the WSL checkout after the licensed files are available. The scripts use CPU and do not require GPU LightGBM; they save data, models, and reports only under ignored local `data/` and `artifacts/` folders.
+To generate fresh MIND scores and fitted artifacts, run the setup and pipeline commands above from the WSL checkout after the licensed files are available. The original nine-model runner uses CPU. In the expanded runner, tree models use CPU while MiniLM and NRMS use the selected `--device` (`cuda` or `cpu`). A completed local run, `20261203T105455Z_c343c605`, is stored under ignored `data/results/model_comparison/`; it uses the previously reviewed MIND-small dev archive and remains exploratory, not confirmatory. Dataset, model, and report outputs stay under ignored local `data/` and `artifacts/` folders.
 
 The API validates and loads the native ranker when first needed. Restart the API after a training run to let it discover the new artifact. It may rank original demo stories when the manifest and feature schema match; the learned model stays disabled for live headlines.
 

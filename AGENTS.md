@@ -42,4 +42,4 @@ For larger independent tasks, use `.agents/skills/orchestrated-engineering/SKILL
 
 ## Validation
 
-The README lists setup and verification commands. The original nine-method benchmark has a measured local MIND-small run from December 3, 2026. The expanded runner was checked on synthetic input with mocked MiniLM vectors, shortened tree and NRMS training, and all 27 result rows. CUDA and the full expanded MIND run still need verification. Record only commands actually run and their observed outcome.
+The README lists setup and verification commands. The expanded runner has a completed local MIND-small run `20261203T105455Z_c343c605`: 27 configurations, 125,354 fit / 31,611 validation / 73,152 test impressions, with NRMS on CUDA. Its dev archive was previously reviewed, so results remain exploratory. The report records commit `65150e4` but `working_tree_clean: false`; no exact dirty-tree patch is retained, so the run is not fully reproducible from that commit alone. Dataset, model, and result files stay ignored under `data/` and `artifacts/`. Record only commands actually run and their observed outcome.
