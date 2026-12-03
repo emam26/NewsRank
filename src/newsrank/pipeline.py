@@ -252,150 +252,27 @@ def _git_provenance() -> dict:
         return {"commit": None, "working_tree_clean": None}
 
 
-def run() -> dict:
-    train_news, all_news, train, validation = ingest()
-    if train.empty or validation.empty:
-        raise ValueError("MIND training and validation behavior tables must both be non-empty")
-    if train["timestamp"].max() >= validation["timestamp"].min():
-        raise ValueError("MIND training timestamps must end before official validation timestamps begin")
-    # Split on distinct timestamps so every impression at a shared time stays together.
-    times = sorted(train["timestamp"].unique())
-    if len(times) < 2:
-        raise ValueError("At least two distinct training timestamps are required for a chronological tune split")
-    split_index = min(len(times) - 1, max(1, math.floor(len(times) * 0.8)))
-    boundary = times[split_index]
-    groups, retrieval, _ = build_groups(train, validation, all_news)
-    processed = DATA / "processed" / "v1"
-    _write_ranking_rows(groups["train"], processed / "ranking_train.parquet")
-    _write_ranking_rows(groups["validation"], processed / "ranking_validation.parquet")
-    train_groups = [group for group in groups["train"] if pd.Timestamp(group["timestamp"]) < boundary]
-    tune_groups = [group for group in groups["train"] if pd.Timestamp(group["timestamp"]) >= boundary]
-    if not train_groups or not tune_groups:
-        raise ValueError("Temporal train/tune split produced an empty partition")
-    x_train, y_train, train_sizes = _rows(train_groups)
-    best_trees = 60
-    best_score = -1.0
-    for trees in (60, 120):
-        candidate = LGBMRanker(objective="lambdarank", metric="ndcg", n_estimators=trees, learning_rate=0.05,
-                               num_leaves=15, random_state=17, n_jobs=-1, verbosity=-1)
-        candidate.fit(x_train, y_train, group=train_sizes)
-        score = _score(tune_groups, candidate)["ndcg_at_10"] or 0.0
-        if score > best_score:
-            best_trees, best_score = trees, score
-    x_full, y_full, full_sizes = _rows(groups["train"])
-    final_model = LGBMRanker(objective="lambdarank", metric="ndcg", n_estimators=best_trees, learning_rate=0.05,
-                             num_leaves=15, random_state=17, n_jobs=-1, verbosity=-1)
-    final_model.fit(x_full, y_full, group=full_sizes)
-    holdout = groups["validation"]
-    unseen_train_articles = {item for group in groups["train"] for item in group["article_ids"]}
-    unseen_groups = [group for group in holdout if any(label and item not in unseen_train_articles for item, label in zip(group["article_ids"], group["labels"]))]
-    short_history = [group for group in holdout if len(group["history"]) <= 3]
-    known_articles = set(all_news["id"])
-    missing_history_metadata = sum(
-        item not in known_articles
-        for frame in (train, validation)
-        for history in frame["history"]
-        for item in str(history).split()
-    )
-    split_info = {
-        "training_start": train["timestamp"].min().isoformat(),
-        "training_end": train["timestamp"].max().isoformat(),
-        "train_tune_boundary": pd.Timestamp(boundary).isoformat(),
-        "official_validation_start": validation["timestamp"].min().isoformat(),
-        "official_validation_end": validation["timestamp"].max().isoformat(),
-        "train_impressions": len(train_groups), "tune_impressions": len(tune_groups),
-        "holdout_impressions": len(holdout), "all_candidates_grouped_by_impression": True,
-    }
-    software_versions = {"python": platform.python_version()}
-    for package in ("pandas", "numpy", "pyarrow", "scikit-learn", "lightgbm"):
-        software_versions[package] = importlib.metadata.version(package)
-    results = {
-        "dataset": "MIND-small",
-        "evidence_type": "offline impression replay; not an online user study",
-        "software_versions": software_versions,
-        "split_boundaries": split_info,
-        "feature_contract": FEATURE_CONTRACT,
-        "feature_contract_version": FEATURE_CONTRACT_VERSION,
-        "feature_config": {"recent_popularity_hours": 24, "text_hash_dimensions": 2**18,
-                           "text_idf": "updated from articles in strictly earlier impressions",
-                           "timestamp_ties": "score the whole timestamp batch before updating replay state"},
-        "features": list(FEATURE_NAMES),
-        "training_config": {"objective": "lambdarank", "num_leaves": 15, "learning_rate": 0.05,
-                            "selected_trees": best_trees, "seed": 17, "n_jobs": -1},
-        "tuning": {"selected_by": "nDCG@10 on later 20% of training impressions", "ndcg_at_10": best_score},
-        "holdout_impressions": len(holdout),
-        "models": {
-            "recent_popularity": _score(holdout, None, feature_index=0),
-            "tfidf_similarity": _score(holdout, None, feature_index=1),
-            "lightgbm_lambdarank": _score(holdout, final_model),
-        },
-        "simulations": {
-            "zero_history": {"label": "simulation: history and user-interest features cleared", "lightgbm_lambdarank": _score(holdout, final_model, cold=True)},
-            "short_history_at_most_3": {"impressions": len(short_history), "lightgbm_lambdarank": _score(short_history, final_model)},
-            "impressions_with_at_least_one_clicked_item_unseen_in_training": {
-                "impressions": len(unseen_groups),
-                "selection_rule": "impression contains a clicked article absent from training candidates",
-                "lightgbm_lambdarank": _score(unseen_groups, final_model)},
-        },
-        "retrieval": retrieval,
-        "limitations": ["Ranking metrics are conditional on articles shown in logged impressions.", "MIND clicks are implicit feedback; offline ranking does not establish causal online benefit."],
-    }
-    baseline = results["models"]["recent_popularity"]
-    results["delta_vs_recent_popularity"] = {
-        name: {metric: (value[metric] - baseline[metric]) if value[metric] is not None and baseline[metric] is not None else None
-               for metric in ("ndcg_at_10", "mrr")}
-        for name, value in results["models"].items() if name != "recent_popularity"
-    }
-    output = DATA / "results"
-    output.mkdir(parents=True, exist_ok=True)
-    raw_paths = [DATA / "raw" / split / name for split in ("train", "validation") for name in ("news.tsv", "behaviors.tsv")]
-    input_hashes = _digest(raw_paths)
-    artifact_dir = ROOT / "artifacts"
-    artifact_dir.mkdir(exist_ok=True)
-    model_path = artifact_dir / "ranker.txt"
-    final_model.booster_.save_model(str(model_path))
-    (artifact_dir / "ranker_features.json").write_text(json.dumps(list(FEATURE_NAMES), indent=2), encoding="utf-8")
-    model_sha256 = hashlib.sha256(model_path.read_bytes()).hexdigest()
-    provenance = _git_provenance()
-    manifest = {
-        "schema_version": 1,
-        "artifact_id": model_sha256,
-        "format": "lightgbm_text",
-        "model_file": model_path.name,
-        "sha256": model_sha256,
-        "dataset": "MIND-small",
-        "feature_contract_version": FEATURE_CONTRACT_VERSION,
-        "features": list(FEATURE_NAMES),
-        "scope": "offline MIND-small replay and local demo only",
-        "live_ranker_qualified": False,
-        "code_commit": provenance["commit"],
-        "input_sha256": input_hashes,
-        "split_boundaries": split_info,
-    }
-    (artifact_dir / "ranker_manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-    results["provenance"] = provenance
-    results["data_version"] = {
-        "sha256": input_hashes,
-        "schema": {"news_columns": NEWS_COLUMNS, "behavior_columns": BEHAVIOR_COLUMNS},
-        "train_news": len(train_news), "all_news": len(all_news),
-        "history_article_ids_missing_metadata": missing_history_metadata,
-    }
-    results["artifact"] = {"id": model_sha256, "format": "lightgbm_text", "manifest": "artifacts/ranker_manifest.json"}
-    (DATA / "processed" / "v1" / "splits.json").write_text(json.dumps(split_info, indent=2), encoding="utf-8")
-    (output / "evaluation.json").write_text(json.dumps(results, indent=2), encoding="utf-8")
-    return results
+def run(accepted_research_terms: bool = False) -> dict:
+    """Run the complete model comparison after the user accepts MIND's terms."""
+    from .model_comparison import run as run_comparison
+    return run_comparison(accepted_research_terms=accepted_research_terms)
 
 
 def main() -> None:
     import argparse
-    parser = argparse.ArgumentParser(description="Build the versioned MIND tables and run temporal ranking evaluation.")
-    parser.add_argument("--validate-only", action="store_true", help="Parse, validate, and export Parquet without training.")
+    parser = argparse.ArgumentParser(description="Run NewsRank's chronological MIND-small model comparison.")
+    parser.add_argument("--validate-only", action="store_true", help="Validate and export prepared TSV tables without fitting models.")
+    parser.add_argument("--i-accepted-microsoft-research-terms", action="store_true",
+                        help="Confirm you read and accepted Microsoft's research license terms yourself.")
     args = parser.parse_args()
+    if not args.i_accepted_microsoft_research_terms:
+        parser.error("Read and accept the Microsoft Research License terms yourself before processing MIND data.")
     if args.validate_only:
         train_news, all_news, train, validation = ingest()
-        print(json.dumps({"train_articles": len(train_news), "all_articles": len(all_news), "train_impressions": len(train), "validation_impressions": len(validation)}, indent=2))
+        print(json.dumps({"train_articles": len(train_news), "all_articles": len(all_news),
+                          "train_impressions": len(train), "validation_impressions": len(validation)}, indent=2))
         return
-    print(json.dumps(run(), indent=2))
+    print(json.dumps(run(accepted_research_terms=True), indent=2))
 
 
 if __name__ == "__main__":

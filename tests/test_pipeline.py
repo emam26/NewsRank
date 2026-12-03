@@ -1,6 +1,7 @@
 from newsrank.pipeline import parse_impressions
 from newsrank import pipeline
 import pandas as pd
+import pytest
 
 
 def test_parse_impressions_keeps_labels_and_groups():
@@ -83,3 +84,10 @@ def test_input_hashes_keep_split_qualified_names(tmp_path):
         "raw/validation/news.tsv", "raw/validation/behaviors.tsv",
     }
     assert all(len(item["sha256"]) == 64 and item["size_bytes"] > 0 for item in hashes.values())
+
+
+def test_model_comparison_requires_the_users_license_confirmation():
+    from newsrank.model_comparison import run
+
+    with pytest.raises(ValueError, match="accept Microsoft's research license"):
+        run()

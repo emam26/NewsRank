@@ -46,10 +46,16 @@ type Feed = {
   has_more?: boolean; next_cursor?: string | null
 }
 type HistoryEntry = { article: Story; event_type: string; happened_at: string; impression_id?: string | null }
+type RankingMetrics = {
+  impressions?: number; positive_impressions?: number; no_click_impressions?: number; auc_impressions?: number
+  auc?: number | null; ndcg_at_5?: number | null; ndcg_at_10: number | null; mrr: number | null
+}
 type Results = {
   available: boolean; status?: 'not_run' | 'error' | 'ready'; dataset?: string
-  holdout_impressions?: number; models?: Record<string, { ndcg_at_10: number | null; mrr: number | null }>
-  delta_vs_recent_popularity?: Record<string, { ndcg_at_10: number | null; mrr: number | null }>
+  holdout_impressions?: number; test_source?: string; model_labels?: Record<string, string>
+  models?: Record<string, RankingMetrics>
+  delta_vs_recent_popularity?: Record<string, Partial<RankingMetrics>>
+  delta_vs_hybrid_heuristic?: Record<string, Partial<RankingMetrics>>
   simulations?: Record<string, { impressions?: number; label?: string; lightgbm_lambdarank?: { ndcg_at_10: number | null; mrr: number | null } }>
   retrieval?: { sampled_impressions?: number; clicked_item_recall_at_100?: number | null; eligible_clicked_items?: number; clicked_items?: number; eligible_fraction?: number | null }
   message?: string
@@ -947,8 +953,20 @@ function EvaluationScreen({ results, status, manualReviews, setManualReviews, on
   results: Results | null; status: LoadStatus; manualReviews: SearchReview[]; setManualReviews: Dispatch<SetStateAction<SearchReview[]>>
   onExportManualReviews: () => void; onClearManualReviews: () => void
 }) {
-  const metric = (name: string, key: 'ndcg_at_10' | 'mrr') => results?.models?.[name]?.[key]
-  const delta = (name: string, key: 'ndcg_at_10' | 'mrr') => name === 'recent_popularity' ? (metric(name, key) == null ? null : 0) : results?.delta_vs_recent_popularity?.[name]?.[key]
+  const metric = (name: string, key: 'auc' | 'mrr' | 'ndcg_at_5' | 'ndcg_at_10') => results?.models?.[name]?.[key]
+  const deltaPopularity = (name: string, key: 'ndcg_at_10') => name === 'recent_popularity' ? (metric(name, key) == null ? null : 0) : results?.delta_vs_recent_popularity?.[name]?.[key]
+  const deltaHeuristic = (name: string, key: 'ndcg_at_10') => name === 'hybrid_heuristic' ? (metric(name, key) == null ? null : 0) : results?.delta_vs_hybrid_heuristic?.[name]?.[key]
+  const comparisonModels = [
+    ['random_order', 'Random order', 'Seeded sanity check', 'Sanity check'],
+    ['recent_popularity', 'Most Popular', 'Clicks from the prior 24 hours', 'Baseline'],
+    ['tfidf_similarity', 'TF-IDF similarity', 'Past-only title similarity', 'Baseline'],
+    ['hybrid_heuristic', 'Hybrid heuristic', 'Fixed popularity, text, and category weights', 'Heuristic'],
+    ['logistic_regression', 'Logistic Regression', 'Pointwise click classifier', 'Learned baseline'],
+    ['lightgbm_classifier', 'LightGBM Classifier', 'Pointwise boosted click classifier', 'Learned baseline'],
+    ['lightgbm_lambdarank', 'LightGBM LambdaRank', 'Pairwise learning-to-rank objective', 'Learned ranker'],
+    ['lightgbm_rank_xendcg', 'LightGBM RankXENDCG', 'Listwise ranking objective', 'Objective comparison'],
+    ['xgboost_lambdamart', 'XGBoost LambdaMART', 'Second-library ranking comparison', 'Library comparison'],
+  ] as const
   const available = status === 'ready' && results?.available
   const retrieval = results?.retrieval
   const eligible = retrieval?.eligible_clicked_items
@@ -958,13 +976,11 @@ function EvaluationScreen({ results, status, manualReviews, setManualReviews, on
     <EvidenceBanner>{status === 'error' ? 'The evaluation endpoint could not be reached, so the local report state is unknown.' : available ? 'Values below are read from the local evaluation report.' : 'No measured MIND evaluation file is attached. Blank cells mean unmeasured or unavailable, not zero performance.'} Offline replay does not establish causal online lift.</EvidenceBanner>
     <section className="studio-stat-grid"><StatCard label="Dataset" value={results?.dataset || 'MIND-small'} detail="Research scope · user accepts the dataset license" icon={Database} /><StatCard label="nDCG@10" value={available ? formatMetric(metric('lightgbm_lambdarank', 'ndcg_at_10')) : '—'} detail={available ? 'Measured LightGBM LambdaRank' : 'No measured report attached'} icon={BarChart3} /><StatCard label="MRR" value={available ? formatMetric(metric('lightgbm_lambdarank', 'mrr')) : '—'} detail={available ? `${results?.holdout_impressions?.toLocaleString() || '—'} holdout impressions` : 'No measured report attached'} icon={Activity} /><StatCard label="Recall@100" value={available ? formatMetric(retrieval?.clicked_item_recall_at_100) : '—'} detail={available ? `${retrieval?.sampled_impressions ?? 0} sampled impressions · eligible clicks ${eligible ?? 0}/${clicked ?? 0} (${formatPercent(retrieval?.eligible_fraction)} eligible)` : 'No measured report attached'} icon={Eye} /></section>
     {status === 'loading' && <StateCard title="Checking for measured results" message="Reading the local evaluation report." loading />}{status === 'error' && <StateCard title="Evaluation unavailable" message="The results endpoint could not be reached." error />}
-    <section className="studio-card"><PanelTitle title="Model comparison" subtitle="Same logged impressions · same time boundary" /><div className="data-table-wrap"><table><thead><tr><th>Method</th><th>Role</th><th>nDCG@10</th><th>MRR</th><th>Δ nDCG@10</th><th>Δ MRR</th></tr></thead><tbody>
-      <ComparisonRow label="Recent popularity" detail="Past-only 24-hour counts" role="Baseline" ndcg={metric('recent_popularity', 'ndcg_at_10')} mrr={metric('recent_popularity', 'mrr')} deltaNdcg={delta('recent_popularity', 'ndcg_at_10')} deltaMrr={delta('recent_popularity', 'mrr')} />
-      <ComparisonRow label="TF-IDF similarity" detail="Past-only text weighting" role="Baseline" ndcg={metric('tfidf_similarity', 'ndcg_at_10')} mrr={metric('tfidf_similarity', 'mrr')} deltaNdcg={delta('tfidf_similarity', 'ndcg_at_10')} deltaMrr={delta('tfidf_similarity', 'mrr')} />
-      <ComparisonRow label="LightGBM LambdaRank" detail="Offline learned ranker" role="Learned ranker" ndcg={metric('lightgbm_lambdarank', 'ndcg_at_10')} mrr={metric('lightgbm_lambdarank', 'mrr')} deltaNdcg={delta('lightgbm_lambdarank', 'ndcg_at_10')} deltaMrr={delta('lightgbm_lambdarank', 'mrr')} />
-    </tbody></table></div><p className="evidence-caption">{results?.message || 'MIND logged-impression metrics do not show live-feed quality or causal lift.'}</p></section>
+    <section className="studio-card"><PanelTitle title="Model comparison" subtitle="Chronological train and validation · MIND-small dev holdout" /><div className="data-table-wrap"><table><thead><tr><th>Method</th><th>Role</th><th>AUC</th><th>MRR</th><th>nDCG@5</th><th>nDCG@10</th><th>Δ vs popular</th><th>Δ vs heuristic</th></tr></thead><tbody>
+      {comparisonModels.map(([name, label, detail, role]) => <ComparisonRow key={name} label={results?.model_labels?.[name] || label} detail={detail} role={role} auc={metric(name, 'auc')} mrr={metric(name, 'mrr')} ndcg5={metric(name, 'ndcg_at_5')} ndcg10={metric(name, 'ndcg_at_10')} deltaPopularity={deltaPopularity(name, 'ndcg_at_10')} deltaHeuristic={deltaHeuristic(name, 'ndcg_at_10')} />)}
+    </tbody></table></div><p className="evidence-caption">{results?.message || `MIND-small dev holdout${results?.test_source ? ` · ${results.test_source}` : ''}. Metrics are conditional on logged candidates and do not show live-feed quality or causal lift.`}</p></section>
     {available && slices && <section className="studio-stat-grid lower-panels"><StatCard label="Zero-history simulation" value={formatMetric(slices.zero_history?.lightgbm_lambdarank?.ndcg_at_10)} detail={`${results?.holdout_impressions ?? 0} holdout impressions · MRR ${formatMetric(slices.zero_history?.lightgbm_lambdarank?.mrr)}`} icon={Activity} /><StatCard label="Short history (≤3)" value={formatMetric(slices.short_history_at_most_3?.lightgbm_lambdarank?.ndcg_at_10)} detail={`${slices.short_history_at_most_3?.impressions ?? 0} impressions · MRR ${formatMetric(slices.short_history_at_most_3?.lightgbm_lambdarank?.mrr)}`} icon={BarChart3} /><StatCard label="Clicked item unseen in training" value={formatMetric(slices.impressions_with_at_least_one_clicked_item_unseen_in_training?.lightgbm_lambdarank?.ndcg_at_10)} detail={`${slices.impressions_with_at_least_one_clicked_item_unseen_in_training?.impressions ?? 0} impressions · MRR ${formatMetric(slices.impressions_with_at_least_one_clicked_item_unseen_in_training?.lightgbm_lambdarank?.mrr)}`} icon={Eye} /></section>}
-    <div className="studio-two-col lower-panels"><section className="studio-card"><PanelTitle title="Evaluation protocol" subtitle="Preserve point-in-time correctness" /><Gate title="Training and validation" detail="Chronological split with strict timestamp separation." state="Documented" /><Gate title="Candidate labels" detail="Replay only stories present in source impressions." state="Documented" /><Gate title="Uncertainty" detail="Report holdout sizes and slices before interpretation." state="Required" /></section><section className="studio-card"><PanelTitle title="Reproduce locally" subtitle="After accepting the MIND license terms yourself" /><pre className="command-block">python -m newsrank.pipeline --help</pre><p className="footnote">The repository README contains the exact data preparation and evaluation commands. No dataset is included in Git.</p></section></div>
+    <div className="studio-two-col lower-panels"><section className="studio-card"><PanelTitle title="Evaluation protocol" subtitle="Preserve point-in-time correctness" /><Gate title="Training and validation" detail="Chronological split with strict timestamp separation." state="Documented" /><Gate title="Candidate labels" detail="Replay only stories present in source impressions." state="Documented" /><Gate title="Uncertainty" detail="MIND-small dev is the final holdout; selecting from its scores makes the comparison exploratory." state="Required" /></section><section className="studio-card"><PanelTitle title="Reproduce locally" subtitle="After accepting the MIND license terms yourself" /><pre className="command-block">python scripts/run_model_comparison.py --help</pre><p className="footnote">The repository README contains the exact data preparation and evaluation commands. No dataset is included in Git.</p></section></div>
   </>
 }
 
@@ -999,7 +1015,7 @@ function FlowStep({ title, detail, className = '' }: { title: string; detail: st
 function Gate({ title, detail, state }: { title: string; detail: string; state: string }) { return <div className="gate"><Clock3 size={16} /><div><strong>{title}</strong><span>{detail}</span></div><em>{state}</em></div> }
 function KeyValue({ label, value }: { label: string; value: string }) { return <div className="key-value"><span>{label}</span><strong>{value}</strong></div> }
 function Metric({ label, value }: { label: string; value: string }) { return <div className="metric"><span>{label}</span><strong>{value}</strong></div> }
-function ComparisonRow({ label, detail, role, ndcg, mrr, deltaNdcg, deltaMrr }: { label: string; detail: string; role: string; ndcg: number | null | undefined; mrr: number | null | undefined; deltaNdcg: number | null | undefined; deltaMrr: number | null | undefined }) { return <tr><td><strong>{label}</strong><small>{detail}</small></td><td>{role}</td><td>{formatMetric(ndcg)}</td><td>{formatMetric(mrr)}</td><td>{formatDelta(deltaNdcg)}</td><td>{formatDelta(deltaMrr)}</td></tr> }
+function ComparisonRow({ label, detail, role, auc, mrr, ndcg5, ndcg10, deltaPopularity, deltaHeuristic }: { label: string; detail: string; role: string; auc?: number | null; mrr?: number | null; ndcg5?: number | null; ndcg10?: number | null; deltaPopularity?: number | null; deltaHeuristic?: number | null }) { return <tr><td><strong>{label}</strong><small>{detail}</small></td><td>{role}</td><td>{formatMetric(auc)}</td><td>{formatMetric(mrr)}</td><td>{formatMetric(ndcg5)}</td><td>{formatMetric(ndcg10)}</td><td>{formatDelta(deltaPopularity)}</td><td>{formatDelta(deltaHeuristic)}</td></tr> }
 
 function studioEyebrow(page: StudioPage) { return ({ overview: 'RECOMMENDATION WORKSPACE', ranking: 'RECOMMENDATION INTELLIGENCE', evaluations: 'MODEL QUALITY', sources: 'DATA ENGINEERING', serving: 'SYSTEM RELIABILITY' })[page] }
 function studioTitle(page: StudioPage) { return ({ overview: 'Model overview', ranking: 'Ranking inspector', evaluations: 'Evaluation & review', sources: 'Data & sources', serving: 'Serving health' })[page] }

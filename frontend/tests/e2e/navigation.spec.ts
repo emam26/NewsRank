@@ -85,14 +85,38 @@ async function stubApi(page: Page, withMore = false, withExposureFlags = false, 
           status: 'ready',
           dataset: 'MIND-small',
           holdout_impressions: 90,
+          test_source: 'MINDsmall_dev; final holdout',
+          model_labels: {
+            random_order: 'Random order', recent_popularity: 'Most Popular', tfidf_similarity: 'TF-IDF similarity',
+            hybrid_heuristic: 'Hybrid heuristic', logistic_regression: 'Logistic Regression',
+            lightgbm_classifier: 'LightGBM Classifier', lightgbm_lambdarank: 'LightGBM LambdaRank',
+            lightgbm_rank_xendcg: 'LightGBM RankXENDCG', xgboost_lambdamart: 'XGBoost LambdaMART',
+          },
           models: {
-            recent_popularity: { ndcg_at_10: 0.31, mrr: 0.4 },
-            tfidf_similarity: { ndcg_at_10: 0.33, mrr: 0.42 },
-            lightgbm_lambdarank: { ndcg_at_10: 0.35, mrr: 0.44 },
+            random_order: { auc: 0.5, ndcg_at_5: 0.12, ndcg_at_10: 0.19, mrr: 0.2 },
+            recent_popularity: { auc: 0.61, ndcg_at_5: 0.28, ndcg_at_10: 0.31, mrr: 0.4 },
+            tfidf_similarity: { auc: 0.63, ndcg_at_5: 0.3, ndcg_at_10: 0.33, mrr: 0.42 },
+            hybrid_heuristic: { auc: 0.64, ndcg_at_5: 0.31, ndcg_at_10: 0.34, mrr: 0.43 },
+            logistic_regression: { auc: 0.65, ndcg_at_5: 0.32, ndcg_at_10: 0.34, mrr: 0.43 },
+            lightgbm_classifier: { auc: 0.66, ndcg_at_5: 0.33, ndcg_at_10: 0.345, mrr: 0.44 },
+            lightgbm_lambdarank: { auc: 0.67, ndcg_at_5: 0.34, ndcg_at_10: 0.35, mrr: 0.44 },
+            lightgbm_rank_xendcg: { auc: 0.66, ndcg_at_5: 0.335, ndcg_at_10: 0.348, mrr: 0.44 },
+            xgboost_lambdamart: { auc: 0.67, ndcg_at_5: 0.34, ndcg_at_10: 0.351, mrr: 0.45 },
           },
           delta_vs_recent_popularity: {
             tfidf_similarity: { ndcg_at_10: 0.02, mrr: 0.02 },
             lightgbm_lambdarank: { ndcg_at_10: 0.04, mrr: 0.04 },
+            xgboost_lambdamart: { ndcg_at_10: 0.041, mrr: 0.05 },
+          },
+          delta_vs_hybrid_heuristic: {
+            random_order: { ndcg_at_10: -0.15 },
+            recent_popularity: { ndcg_at_10: -0.03 },
+            tfidf_similarity: { ndcg_at_10: -0.01 },
+            logistic_regression: { ndcg_at_10: 0.0 },
+            lightgbm_classifier: { ndcg_at_10: 0.005 },
+            lightgbm_lambdarank: { ndcg_at_10: 0.01 },
+            lightgbm_rank_xendcg: { ndcg_at_10: 0.008 },
+            xgboost_lambdamart: { ndcg_at_10: 0.011 },
           },
           simulations: {
             zero_history: { label: 'simulation', lightgbm_lambdarank: { ndcg_at_10: 0.334, mrr: 0.43 } },
@@ -248,6 +272,12 @@ test('shows scores from the feed and actual evaluation response fields', async (
   await page.getByRole('navigation', { name: 'Model Studio navigation' }).getByRole('button', { name: 'Evaluations' }).click()
   await expect(page.getByText('0.612', { exact: true })).toBeVisible()
   await expect(page.getByText('+0.040', { exact: true }).first()).toBeVisible()
+  await expect(page.getByRole('columnheader', { name: 'AUC' })).toBeVisible()
+  await expect(page.getByRole('columnheader', { name: 'nDCG@5' })).toBeVisible()
+  await expect(page.getByRole('columnheader', { name: 'Δ vs heuristic' })).toBeVisible()
+  await expect(page.getByText('XGBoost LambdaMART')).toBeVisible()
+  await expect(page.getByText('0.351', { exact: true })).toBeVisible()
+  await expect(page.getByText('+0.011', { exact: true })).toBeVisible()
   await expect(page.getByText(/12 impressions/)).toBeVisible()
 })
 

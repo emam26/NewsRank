@@ -113,7 +113,7 @@ sudo apt-get update
 sudo apt-get install -y python3-venv libgomp1
 python3 -m venv .venv
 source .venv/bin/activate
-python -m pip install -r requirements.txt
+python -m pip install -r requirements-ml.txt
 python -m pip install -e .
 ```
 
@@ -128,49 +128,51 @@ python scripts/prepare_mind.py \
 
 Both input modes require your own acceptance of Microsoft's terms. The script copies only `news.tsv` and `behaviors.tsv` into `data/raw/train/` and `data/raw/validation/`; it leaves the downloaded or extracted source files unchanged.
 
-After you have personally read and accepted Microsoft's terms, prepare the local TSVs and run the model pipeline:
+After you have personally read and accepted Microsoft's terms, prepare the local TSVs and run the complete model comparison:
 
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-python -m pip install -r requirements.txt
+python -m pip install -r requirements-ml.txt
 python -m pip install -e .
-python scripts/run_pipeline.py --validate-only
-python scripts/run_pipeline.py
+python scripts/prepare_mind.py --train-dir data/MINDsmall_train --validation-dir data/MINDsmall_dev --i-accepted-microsoft-research-terms
+python scripts/run_model_comparison.py --validate-only --i-accepted-microsoft-research-terms
+python scripts/run_model_comparison.py --i-accepted-microsoft-research-terms
 ```
 
-`--validate-only` checks the prepared tables and writes processed Parquet files; it does not train a model. The second command runs training and creates the local evaluation report and ranker artifact.
+`--validate-only` checks the prepared tables and writes processed Parquet files; it does not fit models. The last command runs the batch and saves progress after each learned model. `requirements-ml.txt` adds the CPU-only XGBoost package needed for this comparison without adding it to the web app's normal dependencies.
 
-The LambdaRank model uses LightGBM's CPU implementation by default. MIND-small does not require GPU training; the available GPU is not used by this simple ranker.
+The batch compares seeded random order, 24-hour popularity, title similarity, the fixed hybrid heuristic, Logistic Regression, LightGBM Classifier, LightGBM LambdaRank, LightGBM RankXENDCG, and XGBoost LambdaMART. Neural models such as NRMS are deferred because they need a separate text-training pipeline. This tree and linear-model suite uses CPU; it has no training epochs. The tree rankers compare 60 and 120 boosting rounds using the internal validation split.
 
 ## Reproducible evaluation
 
 With those files under `data/raw/train/` and `data/raw/validation/`:
 
 ```powershell
-python scripts/run_pipeline.py --validate-only
-python scripts/run_pipeline.py
+python scripts/run_model_comparison.py --validate-only --i-accepted-microsoft-research-terms
+python scripts/run_model_comparison.py --i-accepted-microsoft-research-terms
 ```
 
-The pipeline validates timestamps, unique IDs, and candidate-to-news joins, then writes versioned Parquet tables to `data/processed/v1/`. It splits the labeled training archive chronologically at an 80/20 boundary between distinct timestamps. All candidates from an impression and every impression sharing a timestamp remain together. The later training portion selects 60 vs. 120 LambdaRank trees; the official labeled MIND-small validation archive is used as the final holdout after settings are frozen.
+The pipeline validates timestamps, unique IDs, and candidate-to-news joins, then writes versioned Parquet tables to `data/processed/v1/`. It splits MIND-small train chronologically at an 80/20 boundary between distinct timestamps. The first 80% fits models; the later 20% selects tree rounds. All candidates in an impression and all impressions sharing a timestamp stay together. The original MIND-small dev archive is saved as the final `test` holdout; it is officially named `dev`, not a separate test download.
 
 For every impression, popularity uses clicks from strictly earlier impressions within 24 hours. User history comes from the source's pre-impression `History` field. Offline text uses a fixed hashing vocabulary; IDF counts update only from articles in strictly earlier impressions, so future article text does not set the historical weights. Article availability in retrieval is a conservative proxy: an article must have appeared in a strictly earlier impression. Validation replay can use clicks from earlier validation impressions, as they would be observed before later requests in an online stream; model parameters stay frozen. Training and validation timestamps are checked for separation before replay.
 
-The feature contract is versioned in `src/newsrank/features.py` and copied into the evaluation report. Offline and online paths now use title-only input. Offline MIND replay uses fixed hashing and point-in-time IDF; online heuristic serving fits TF-IDF to the request catalog, so matching fields do not prove equal feature values. The serving health response validates artifacts, but the learned ranker remains disabled for live publisher headlines until encoder parity and separate live-domain qualification are measured. A fresh MIND run is required after accepting the license to produce scores for this title-only contract.
+The feature contract is versioned in `src/newsrank/features.py` and copied into the evaluation report. Offline and online paths use title-only input. Offline MIND replay uses fixed hashing and point-in-time IDF; online heuristic serving fits TF-IDF to the request catalog, so matching fields do not prove equal feature values. The serving health response validates artifacts, but the learned ranker remains disabled for live publisher headlines until encoder parity and separate live-domain qualification are measured.
 
 Generated local files:
 
 - `data/processed/v1/news.parquet` and behavior tables: validated, versioned data.
-- `data/processed/v1/ranking_train.parquet` and `ranking_validation.parquet`: one row per shown article, with impression ID, label, and the three historical features.
+- `data/processed/v1/ranking_train.parquet`, `ranking_validation.parquet`, and `ranking_test.parquet`: one row per shown article, with impression ID, label, and the three historical features.
 - `data/processed/v1/splits.json`: observed time boundaries and group counts.
-- `data/results/evaluation.json`: measured nDCG@10, MRR, deltas vs. popularity, cold-start simulations, unseen-article results, and sampled Recall@100 plus eligibility.
+- `data/results/model_comparison/<run-id>/`: timestamped run folder with `train_metrics.json`, `validation_metrics.json`, `test_metrics.json`, `comparison.csv`, `report.json`, `progress.json`, and saved fitted models. Metrics and progress update after each learned model finishes.
+- `data/results/evaluation.json`: latest test-holdout metrics, read by the local Model Studio.
 - `artifacts/ranker.txt`, `ranker_features.json`, and `ranker_manifest.json`: native LightGBM model, feature names, artifact checksum, feature contract, data hashes, split boundaries, and code commit.
 
-**Interpretation:** ranking scores are conditional on articles that appeared in logged impressions. They do not establish performance over the whole catalog or causal benefit in a live product. Clicks are implicit feedback. Zero-history results are labeled simulations. Retrieval Recall@100 uses up to 1,000 evenly spaced validation impressions and reports the eligible-click fraction separately. Short-history and unseen-clicked-item slices are descriptive subsets; check their impression counts before interpreting them.
+Metrics are macro-averaged by impression. nDCG and MRR omit impressions with no clicks; AUC omits impressions without both click and non-click candidates, and reports its valid-impression count. **Interpretation:** ranking scores are conditional on articles that appeared in logged impressions and do not establish performance over the whole catalog or causal benefit in a live product. The MIND-small dev holdout is used once for comparison; choosing a winner after reviewing it makes that comparison exploratory. A separate untouched test set would be needed for a confirmatory model-selection claim.
 
 The evaluation output is not committed by default. When you run it locally, the API reads it and the UI displays the actual measured MIND results. There are no placeholder benchmark scores.
 
-**Training is required** to generate the MIND score table and the fitted LambdaRank artifact. The pipeline trains LightGBM on CPU by default; MIND-small is modest enough for this simpler setup. It is WSL-friendly, but you need not configure GPU LightGBM. Run the setup and pipeline commands above from the WSL checkout after the licensed files are available. The files and outputs remain local and git-ignored.
+**Training is required** to generate the MIND score table and fitted model artifacts. Run the setup and pipeline commands above from the WSL checkout after the licensed files are available. The scripts use CPU and do not require GPU LightGBM; they save data, models, and reports only under ignored local `data/` and `artifacts/` folders.
 
 The API validates and loads the native ranker when first needed. Restart the API after a training run to let it discover the new artifact. It may rank original demo stories when the manifest and feature schema match; the learned model stays disabled for live headlines.
 
