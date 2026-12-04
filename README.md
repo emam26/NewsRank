@@ -191,6 +191,18 @@ To generate fresh MIND scores and fitted artifacts, run the setup and pipeline c
 
 The API validates and loads the native ranker when first needed. Restart the API after a training run to let it discover the new artifact. It may rank original demo stories when the manifest and feature schema match; the learned model stays disabled for live headlines.
 
+### Focused validation-only feature ablation (M2)
+
+After accepting the research terms, use a clean committed checkout in the existing experiment environment:
+
+```bash
+python -m newsrank.ablation --i-accepted-microsoft-research-terms --device cuda
+```
+
+Use `--device cpu` when CUDA is unavailable. The study reads only `data/raw/train/`, reuses chronological replay and the original distinct-timestamp split, and fixes LambdaRank at 120 boosting rounds. It compares the original three features, eight-feature popularity extension, all 13 features, removal of the three expanded-history features, removal of both semantic features, removal of all six popularity features, and a six-feature popularity-only ranker without any personalized inputs. The original heuristic and recent-popularity baseline use the same validation impressions. Removing expanded history still retains base personalization and semantic similarity; the popularity-only model is the non-personalized control.
+
+Outputs are isolated under ignored `data/results/feature_ablation/<run-id>/`: progress, report, comparison table, feature order, provenance, input hashes, chronological windows, history cohorts and paired user-clustered intervals. Batch prediction time excludes encoding and is not online latency. The already inspected development validation data are exploratory; the official dev archive is not read. No model is exported to serving, no existing experiment report is overwritten, and the live learned-ranker gate remains closed.
+
 ## Serving and load measurement
 
 The API writes one local JSONL record per request to `data/results/requests.jsonl` and exposes recent in-process p50/p95 latency at `/api/metrics`. Run the load check while the API is running:
