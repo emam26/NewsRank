@@ -380,6 +380,12 @@ def test_live_heuristic_returns_feature_diagnostics_for_ranking_inspector(tmp_pa
     assert all(set(item["ranking_features"]) == {"recent_popularity", "content_similarity", "category_interest"} for item in feed["articles"])
 
 
+def test_request_metrics_use_nearest_rank_for_p95(monkeypatch):
+    monkeypatch.setattr(api, "latencies", [10.0, 20.0, 30.0, 40.0])
+    result = api.request_metrics()
+    assert result == {"requests": 4, "p50_ms": 20.0, "p95_ms": 40.0}
+
+
 def test_load_test_endpoint_reports_missing_or_filtered_local_artifact(tmp_path, monkeypatch):
     monkeypatch.setattr(api, "LOAD_TEST_PATH", tmp_path / "load_test.json")
     assert api.load_test_results()["status"] == "not_run"

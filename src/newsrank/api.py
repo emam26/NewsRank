@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import hashlib
+import math
 import os
 import re
 import sqlite3
@@ -14,12 +16,14 @@ from pathlib import Path
 from threading import Lock
 from urllib.parse import urlsplit
 
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from .features import FEATURE_CONTRACT_VERSION
 from .recommender import TOPIC_PREFERENCE_BOOST, get_ranker_status, load_catalog, rank_articles
+from .lightweight_contract import LIVE_QUALIFIED as LIGHTWEIGHT_LIVE_QUALIFIED, VERSION as LIGHTWEIGHT_CONTRACT_VERSION
 from .news_source import (
     COUNTRIES,
     can_fetch_gnews_page,
@@ -30,12 +34,23 @@ from .news_source import (
     normalize_search_query,
 )
 from .related import related_coverage
+from .public_sessions import issue_session, verify_session
+from .collect_headlines import CATEGORIES as COLLECTION_CATEGORIES, read_cache as read_collected_headlines
 
 ROOT = Path(__file__).resolve().parents[2]
 DB_PATH = Path(os.getenv("NEWSRANK_DB_PATH", ROOT / "data" / "newsrank.db"))
 RESULTS_PATH = Path(os.getenv("NEWSRANK_RESULTS_PATH", ROOT / "data" / "results" / "evaluation.json"))
+PUBLIC_DEMO_MODE = os.getenv("NEWSRANK_PUBLIC_DEMO", "false").lower() in {"1", "true", "yes"}
+PRODUCTION_MODE = os.getenv("NEWSRANK_ENV", "development").lower() == "production"
+SESSION_COOKIE = "newsrank_session"
+SESSION_SECRET = os.getenv("NEWSRANK_SESSION_SECRET", "").encode("utf-8")
+SESSION_TTL_SECONDS = min(max(int(os.getenv("NEWSRANK_SESSION_TTL_SECONDS", "604800")), 300), 604800)
+COOKIE_SAMESITE = os.getenv("NEWSRANK_COOKIE_SAMESITE", "lax").lower()
+COOKIE_SECURE = os.getenv("NEWSRANK_COOKIE_SECURE", "true" if PRODUCTION_MODE else "false").lower() in {"1", "true", "yes"}
+MAX_REQUEST_BYTES = 64 * 1024
+SHADOW_ENABLED = os.getenv("NEWSRANK_SHADOW_ENABLED", "false").lower() in {"1", "true", "yes"}
 LOAD_TEST_PATH = ROOT / "data" / "results" / "load_test.json"
-METRICS_PATH = ROOT / "data" / "results" / "requests.jsonl"
+METRICS_PATH = Path(os.getenv("NEWSRANK_METRICS_PATH", ROOT / "data" / "results" / "requests.jsonl"))
 ARTICLES = load_catalog()
 article_by_id = {article["id"]: article for article in ARTICLES}
 live_article_by_id: dict[str, tuple[float, dict]] = {}
@@ -49,17 +64,104 @@ FEED_SNAPSHOT_TTL_SECONDS = 30 * 60
 MAX_FEED_SNAPSHOTS = 100
 feed_snapshots: dict[str, tuple[float, dict]] = {}
 feed_snapshot_lock = Lock()
+public_session_cleanup_lock = Lock()
+last_public_session_cleanup = 0.0
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    validate_runtime_config()
     initialize_db()
     yield
 
 
 app = FastAPI(title="NewsRank API", version="0.1.0", lifespan=lifespan)
-cors_origins = {"http://localhost:5175", "http://127.0.0.1:5175"}
-cors_origins.update(origin.strip() for origin in os.getenv("NEWSRANK_CORS_ORIGINS", "").split(",") if origin.strip())
-app.add_middleware(CORSMiddleware, allow_origins=sorted(cors_origins), allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
+configured_origins = {origin.strip() for origin in os.getenv("NEWSRANK_CORS_ORIGINS", "").split(",") if origin.strip()}
+cors_origins = configured_origins if PRODUCTION_MODE else {"http://localhost:5175", "http://127.0.0.1:5175", *configured_origins}
+app.add_middleware(CORSMiddleware, allow_origins=sorted(cors_origins), allow_credentials=True,
+                   allow_methods=["GET", "POST", "DELETE", "OPTIONS"], allow_headers=["Content-Type"])
+
+
+def validate_runtime_config() -> None:
+    if "*" in configured_origins:
+        raise RuntimeError("NEWSRANK_CORS_ORIGINS cannot contain a wildcard")
+    if PUBLIC_DEMO_MODE:
+        if len(SESSION_SECRET) < 32:
+            raise RuntimeError("NEWSRANK_SESSION_SECRET must contain at least 32 bytes in public-demo mode")
+        if COOKIE_SAMESITE not in {"lax", "strict", "none"}:
+            raise RuntimeError("NEWSRANK_COOKIE_SAMESITE must be lax, strict, or none")
+        if (COOKIE_SAMESITE == "none" or PRODUCTION_MODE) and not COOKIE_SECURE:
+            raise RuntimeError("Public cross-site or production session cookies must be Secure")
+    if PRODUCTION_MODE:
+        if not configured_origins or any(origin == "*" for origin in configured_origins):
+            raise RuntimeError("Production requires explicit NEWSRANK_CORS_ORIGINS without wildcards")
+        if any(not origin.startswith("https://") for origin in configured_origins):
+            raise RuntimeError("Production CORS origins must use HTTPS")
+
+
+def current_public_session(request: Request) -> dict | None:
+    if not PUBLIC_DEMO_MODE:
+        return None
+    _cleanup_expired_public_sessions_if_due()
+    try:
+        session = verify_session(request.cookies.get(SESSION_COOKIE, ""), SESSION_SECRET)
+    except ValueError:
+        return None
+    if not session:
+        return None
+    profile_id = f"guest-{session['profile_id']}"
+    session_hash = hashlib.sha256(session["session_id"].encode("ascii")).hexdigest()
+    with connect() as db:
+        row = db.execute("SELECT expires_at FROM public_sessions WHERE session_hash=? AND profile_id=?",
+                         (session_hash, profile_id)).fetchone()
+    expires_at = datetime.fromtimestamp(session["expires_at"], timezone.utc).isoformat()
+    if not row or row["expires_at"] != expires_at:
+        return None
+    return {**session, "profile_id": profile_id}
+
+
+def authorize_profile(request: Request, requested_profile_id: str) -> None:
+    if not PUBLIC_DEMO_MODE:
+        return
+    session = current_public_session(request)
+    if not session:
+        raise HTTPException(status_code=401, detail="A valid reader session is required")
+    if requested_profile_id != session["profile_id"]:
+        raise HTTPException(status_code=403, detail="This profile belongs to another reader session")
+
+
+@app.middleware("http")
+async def enforce_request_bounds(request: Request, call_next):
+    content_length = request.headers.get("content-length")
+    if content_length:
+        try:
+            if int(content_length) > MAX_REQUEST_BYTES:
+                return JSONResponse({"detail": "Request body is too large"}, status_code=413)
+        except ValueError:
+            return JSONResponse({"detail": "Invalid Content-Length"}, status_code=400)
+
+    chunks = bytearray()
+    receive = request.receive
+    while True:
+        message = await receive()
+        if message["type"] == "http.disconnect":
+            return JSONResponse({"detail": "Request disconnected"}, status_code=400)
+        chunk = message.get("body", b"")
+        if len(chunks) + len(chunk) > MAX_REQUEST_BYTES:
+            return JSONResponse({"detail": "Request body is too large"}, status_code=413)
+        chunks.extend(chunk)
+        if not message.get("more_body", False):
+            break
+    body = bytes(chunks)
+
+    async def replay_body():
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    request._receive = replay_body
+    response = await call_next(request)
+    if PUBLIC_DEMO_MODE and request.url.path.startswith("/api/"):
+        response.headers["Cache-Control"] = "private, no-store"
+        response.headers["Vary"] = "Cookie"
+    return response
 
 
 def connect() -> sqlite3.Connection:
@@ -275,8 +377,11 @@ def _attach_related_ids(articles: list[dict]) -> list[dict]:
     return [{**article, "related_ids": matches.get(str(article.get("id") or ""), [])} for article in articles]
 
 
-def initialize_db() -> None:
-    with connect() as db:
+def _apply_sqlite_migrations(db) -> int:
+    """Apply the small ordered SQLite schema upgrades used by local serving."""
+    db.execute("CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)")
+    current = db.execute("SELECT COALESCE(MAX(version), 0) FROM schema_migrations").fetchone()[0]
+    if current < 1:
         db.execute("CREATE TABLE IF NOT EXISTS profiles (id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL)")
         db.execute("CREATE TABLE IF NOT EXISTS clicks (id INTEGER PRIMARY KEY AUTOINCREMENT, profile_id TEXT NOT NULL, article_id TEXT NOT NULL, clicked_at TEXT NOT NULL, article_data TEXT, event_type TEXT NOT NULL DEFAULT 'legacy_preview')")
         db.execute("CREATE TABLE IF NOT EXISTS impressions (id TEXT PRIMARY KEY, profile_id TEXT NOT NULL, created_at TEXT NOT NULL, source_mode TEXT NOT NULL, ranking_mode TEXT NOT NULL, surface TEXT NOT NULL DEFAULT 'legacy')")
@@ -293,12 +398,26 @@ def initialize_db() -> None:
             db.execute("ALTER TABLE clicks ADD COLUMN article_data TEXT")
         if "event_type" not in click_columns:
             db.execute("ALTER TABLE clicks ADD COLUMN event_type TEXT NOT NULL DEFAULT 'legacy_preview'")
-        impression_item_columns = {row[1] for row in db.execute("PRAGMA table_info(impression_items)")}
-        if "publisher_link_available" not in impression_item_columns:
+        item_columns = {row[1] for row in db.execute("PRAGMA table_info(impression_items)")}
+        if "publisher_link_available" not in item_columns:
             db.execute("ALTER TABLE impression_items ADD COLUMN publisher_link_available INTEGER NOT NULL DEFAULT 0")
         impression_columns = {row[1] for row in db.execute("PRAGMA table_info(impressions)")}
         if "surface" not in impression_columns:
             db.execute("ALTER TABLE impressions ADD COLUMN surface TEXT NOT NULL DEFAULT 'legacy'")
+        db.execute("INSERT INTO schema_migrations(version, applied_at) VALUES (1, ?)", (datetime.now(timezone.utc).isoformat(),))
+        current = 1
+    if current < 2:
+        db.execute("CREATE TABLE IF NOT EXISTS public_sessions (session_hash TEXT PRIMARY KEY, profile_id TEXT NOT NULL UNIQUE, expires_at TEXT NOT NULL, created_at TEXT NOT NULL)")
+        db.execute("CREATE TABLE IF NOT EXISTS collected_headlines (url TEXT PRIMARY KEY, metadata TEXT NOT NULL, last_seen TEXT NOT NULL)")
+        db.execute("CREATE TABLE IF NOT EXISTS collection_status (category TEXT PRIMARY KEY, last_attempt TEXT NOT NULL, last_success TEXT, status TEXT NOT NULL)")
+        db.execute("INSERT INTO schema_migrations(version, applied_at) VALUES (2, ?)", (datetime.now(timezone.utc).isoformat(),))
+        current = 2
+    return current
+
+
+def initialize_db() -> None:
+    with connect() as db:
+        _apply_sqlite_migrations(db)
         profiles = [
             ("technology", "Technology reader", "Starts with technology headlines; story interactions shape the feed"),
             ("sports", "Sports reader", "Starts with sports headlines; story interactions shape the feed"),
@@ -317,6 +436,52 @@ def initialize_db() -> None:
                     ("sports", item, now) for item in ("sports-01", "sports-02", "sports-03")
                 ])
             db.execute("INSERT INTO app_state(key, value) VALUES ('demo_history_seeded', '1')")
+
+
+def _delete_profile_data(db, profile_id: str) -> int:
+    deleted = db.execute("DELETE FROM clicks WHERE profile_id=?", (profile_id,)).rowcount
+    deleted += db.execute("DELETE FROM impressions WHERE profile_id=?", (profile_id,)).rowcount
+    db.execute("DELETE FROM profiles WHERE id=?", (profile_id,))
+    return deleted
+
+
+def _expire_public_sessions(db, now: str) -> None:
+    expired = db.execute("SELECT session_hash, profile_id FROM public_sessions WHERE expires_at<=?", (now,)).fetchall()
+    for session in expired:
+        _delete_profile_data(db, session["profile_id"])
+        db.execute("DELETE FROM public_sessions WHERE session_hash=?", (session["session_hash"],))
+    if expired:
+        expired_profiles = {session["profile_id"] for session in expired}
+        with feed_snapshot_lock:
+            for snapshot_id, (_, snapshot) in list(feed_snapshots.items()):
+                if snapshot.get("metadata", {}).get("profile_id") in expired_profiles:
+                    del feed_snapshots[snapshot_id]
+
+
+def _cleanup_expired_public_sessions_if_due() -> None:
+    global last_public_session_cleanup
+    now_monotonic = time.monotonic()
+    if now_monotonic - last_public_session_cleanup < 600:
+        return
+    with public_session_cleanup_lock:
+        if now_monotonic - last_public_session_cleanup < 600:
+            return
+        now = datetime.now(timezone.utc).isoformat()
+        with connect() as db:
+            _expire_public_sessions(db, now)
+        last_public_session_cleanup = now_monotonic
+
+
+def _scheduled_collection_status() -> list[dict]:
+    output = []
+    for category in COLLECTION_CATEGORIES:
+        try:
+            cached = read_collected_headlines(DB_PATH, category)
+        except (OSError, ValueError):
+            cached = {"articles": [], "status": "unavailable", "cached_at": None, "last_success": None}
+        output.append({"category": category, "status": cached["status"], "article_count": len(cached["articles"]),
+                       "cached_at": cached["cached_at"], "last_success": cached["last_success"]})
+    return output
 
 
 @app.middleware("http")
@@ -372,16 +537,90 @@ def health():
     model = get_ranker_status()
     return {
         "status": "ok",
-        "readiness": "ready",
         "model_loaded": model["status"] == "loaded",
         "model": model,
         "live_ranker_enabled": False,
+        "current_ranking_strategy": "provider_order_or_deterministic_heuristic",
+        "live_qualification_status": "not_qualified",
+        "shadow_evaluation": _shadow_status(),
         "feature_contract_version": FEATURE_CONTRACT_VERSION,
     }
 
 
+def _shadow_status() -> dict:
+    if not SHADOW_ENABLED:
+        return {"status": "disabled", "local_only": True}
+    if not LIGHTWEIGHT_LIVE_QUALIFIED:
+        return {"status": "unavailable", "local_only": True,
+                "reason": "live_feature_and_artifact_compatibility_not_qualified",
+                "feature_contract_version": LIGHTWEIGHT_CONTRACT_VERSION}
+    return {"status": "unavailable", "local_only": True, "reason": "shadow_runner_not_configured"}
+
+
+@app.get("/api/shadow-status")
+def shadow_status(request: Request):
+    host = request.client.host if request.client else ""
+    if PUBLIC_DEMO_MODE or PRODUCTION_MODE or host not in {"127.0.0.1", "::1", "testclient"}:
+        raise HTTPException(status_code=404, detail="Not found")
+    return _shadow_status()
+
+
+@app.get("/api/ready")
+def readiness():
+    try:
+        validate_runtime_config()
+        with connect() as db:
+            db.execute("SELECT 1").fetchone()
+            schema_version = db.execute("SELECT COALESCE(MAX(version), 0) FROM schema_migrations").fetchone()[0]
+    except Exception as error:
+        raise HTTPException(status_code=503, detail="API storage or runtime configuration is not ready") from error
+    return {"status": "ready", "database": "sqlite", "schema_version": schema_version, "public_demo": PUBLIC_DEMO_MODE}
+
+
+@app.post("/api/session")
+def create_public_session(request: Request, response: Response):
+    if not PUBLIC_DEMO_MODE:
+        return {"mode": "local_demo"}
+    try:
+        validate_runtime_config()
+    except RuntimeError as error:
+        raise HTTPException(status_code=503, detail="Public demo session configuration is unavailable") from error
+    current = current_public_session(request)
+    if current:
+        return {"mode": "public_demo", "profile": {"id": current["profile_id"], "name": "Private demo reader",
+                "description": "This browser session has an isolated local demo history"},
+                "expires_at": current["expires_at"]}
+
+    token = issue_session(SESSION_SECRET, ttl_seconds=SESSION_TTL_SECONDS)
+    session = verify_session(token, SESSION_SECRET)
+    profile_id = f"guest-{session['profile_id']}"
+    expires_at = datetime.fromtimestamp(session["expires_at"], timezone.utc).isoformat()
+    session_hash = hashlib.sha256(session["session_id"].encode("ascii")).hexdigest()
+    now = datetime.now(timezone.utc).isoformat()
+    with connect() as db:
+        _expire_public_sessions(db, now)
+        db.execute("INSERT INTO profiles(id, name, description) VALUES (?, ?, ?)",
+                   (profile_id, "Private demo reader", "This browser session has an isolated local demo history"))
+        db.execute("INSERT INTO public_sessions(session_hash, profile_id, expires_at, created_at) VALUES (?, ?, ?, ?)",
+                   (session_hash, profile_id, expires_at, now))
+    response.set_cookie(SESSION_COOKIE, token, max_age=SESSION_TTL_SECONDS, expires=SESSION_TTL_SECONDS,
+                        httponly=True, secure=COOKIE_SECURE, samesite=COOKIE_SAMESITE, path="/api")
+    response.headers["Cache-Control"] = "private, no-store"
+    return {"mode": "public_demo", "profile": {"id": profile_id, "name": "Private demo reader",
+            "description": "This browser session has an isolated local demo history"}, "expires_at": session["expires_at"]}
+
+
 @app.get("/api/profiles")
-def profiles():
+def profiles(request: Request = None):
+    if PUBLIC_DEMO_MODE:
+        if request is None:
+            raise HTTPException(status_code=401, detail="A valid reader session is required")
+        session = current_public_session(request)
+        if not session:
+            raise HTTPException(status_code=401, detail="A valid reader session is required")
+        with connect() as db:
+            row = db.execute("SELECT id, name, description, (SELECT COUNT(*) FROM clicks c WHERE c.profile_id=p.id) + (SELECT COUNT(*) FROM events e WHERE e.profile_id=p.id) AS history_count FROM profiles p WHERE p.id=?", (session["profile_id"],)).fetchone()
+        return [dict(row)] if row else []
     with connect() as db:
         rows = db.execute("SELECT p.id, p.name, p.description, (SELECT COUNT(*) FROM clicks c WHERE c.profile_id=p.id) + (SELECT COUNT(*) FROM events e WHERE e.profile_id=p.id) AS history_count FROM profiles p ORDER BY CASE p.id WHEN 'technology' THEN 1 WHEN 'sports' THEN 2 ELSE 3 END").fetchall()
     return [dict(row) for row in rows]
@@ -401,7 +640,12 @@ def feed(
     muted_publishers: Annotated[list[str], Query()] = [],
     muted_title_phrases: Annotated[list[str], Query()] = [],
     category_spread: Annotated[str, Query(pattern="^(focused|balanced|broad)$")] = "focused",
+    request: Request = None,
 ):
+    if request is not None:
+        authorize_profile(request, profile_id)
+    elif PUBLIC_DEMO_MODE:
+        raise HTTPException(status_code=401, detail="A valid reader session is required")
     country = country.upper()
     if tab == "trending":
         category_spread = "focused"
@@ -482,12 +726,22 @@ def feed(
         else:
             news_category = "general" if category == "all" else category
         candidates, state = fetch_headlines(news_category, country=country, force_refresh=refresh)
+        scheduled_cache = None
+        if not candidates and not country:
+            scheduled_cache = read_collected_headlines(DB_PATH, news_category)
+            if scheduled_cache["articles"]:
+                candidates = scheduled_cache["articles"]
+                state = "scheduled_cache"
         if candidates:
-            source_mode = "live_cached" if state == "stale" else "live"
+            source_mode = "live_cached" if state in {"stale", "scheduled_cache"} else "live"
             providers = list(dict.fromkeys(item.get("provider_name", "News provider") for item in candidates))
             provider_label = ", ".join(providers)
             category_label = "headlines across topics" if category == "all" else f"{news_category} headlines"
-            if country:
+            if state == "scheduled_cache" and scheduled_cache:
+                freshness = "fresh" if scheduled_cache["status"] == "fresh" else "stale"
+                source_message = (f"Live sources are unavailable; showing {freshness} scheduled GDELT headlines last collected "
+                                 f"{scheduled_cache['cached_at']}. Cached headlines may be older than the current news cycle.")
+            elif country:
                 source_message = (
                     f"Country-focused headlines for {COUNTRIES[country][0]} from {provider_label}. "
                     "English-language results may include coverage about the country as well as publishers located there."
@@ -500,7 +754,7 @@ def feed(
                 source_message = f"Live headlines from {provider_label}. This view is not ranked by NewsRank reader clicks."
             else:
                 source_message = f"Live {category_label} from {provider_label}. Preview openings and publisher clicks update this local profile's ranking."
-            if source_mode == "live_cached":
+            if source_mode == "live_cached" and state != "scheduled_cache":
                 if country:
                     source_message = f"Live sources are temporarily unavailable; showing cached country-focused headlines for {COUNTRIES[country][0]} from {provider_label}."
                 else:
@@ -653,7 +907,11 @@ def feed(
 
 
 @app.post("/api/search")
-def search(payload: SearchRequest):
+def search(payload: SearchRequest, request: Request = None):
+    if request is not None:
+        authorize_profile(request, payload.profile_id)
+    elif PUBLIC_DEMO_MODE:
+        raise HTTPException(status_code=401, detail="A valid reader session is required")
     try:
         query = normalize_search_query(payload.query)
     except ValueError as error:
@@ -724,7 +982,11 @@ def search(payload: SearchRequest):
 
 
 @app.post("/api/events")
-def record_event(payload: EventRequest):
+def record_event(payload: EventRequest, request: Request = None):
+    if request is not None:
+        authorize_profile(request, payload.profile_id)
+    elif PUBLIC_DEMO_MODE:
+        raise HTTPException(status_code=401, detail="A valid reader session is required")
     event_id, impression_id = str(payload.event_id), str(payload.impression_id)
     feedback_types = {"save", "unsave", "hide", "unhide"}
     with connect() as db:
@@ -791,8 +1053,12 @@ def record_event(payload: EventRequest):
 
 
 @app.post("/api/exposures")
-def record_exposure(payload: ExposureRequest):
+def record_exposure(payload: ExposureRequest, request: Request = None):
     """Record one viewport exposure per article in a feed impression."""
+    if request is not None:
+        authorize_profile(request, payload.profile_id)
+    elif PUBLIC_DEMO_MODE:
+        raise HTTPException(status_code=401, detail="A valid reader session is required")
     impression_id = str(payload.impression_id)
     with connect() as db:
         item = db.execute(
@@ -830,7 +1096,11 @@ def record_exposure(payload: ExposureRequest):
 
 
 @app.get("/api/history")
-def interaction_history(profile_id: str = Query(...)):
+def interaction_history(profile_id: str = Query(...), request: Request = None):
+    if request is not None:
+        authorize_profile(request, profile_id)
+    elif PUBLIC_DEMO_MODE:
+        raise HTTPException(status_code=401, detail="A valid reader session is required")
     with connect() as db:
         if db.execute("SELECT 1 FROM profiles WHERE id=?", (profile_id,)).fetchone() is None:
             raise HTTPException(status_code=404, detail="Profile not found")
@@ -861,7 +1131,11 @@ def interaction_history(profile_id: str = Query(...)):
 
 
 @app.delete("/api/history")
-def clear_interaction_history(profile_id: str = Query(...)):
+def clear_interaction_history(profile_id: str = Query(...), request: Request = None):
+    if request is not None:
+        authorize_profile(request, profile_id)
+    elif PUBLIC_DEMO_MODE:
+        raise HTTPException(status_code=401, detail="A valid reader session is required")
     with connect() as db:
         if db.execute("SELECT 1 FROM profiles WHERE id=?", (profile_id,)).fetchone() is None:
             raise HTTPException(status_code=404, detail="Profile not found")
@@ -869,11 +1143,20 @@ def clear_interaction_history(profile_id: str = Query(...)):
         deleted_feedback = db.execute("DELETE FROM feedback_events WHERE profile_id=?", (profile_id,)).rowcount
         deleted_legacy = db.execute("DELETE FROM clicks WHERE profile_id=?", (profile_id,)).rowcount
         deleted_exposures = db.execute("DELETE FROM exposures WHERE profile_id=?", (profile_id,)).rowcount
+        db.execute("DELETE FROM impressions WHERE profile_id=?", (profile_id,))
+    with feed_snapshot_lock:
+        for snapshot_id, (_, snapshot) in list(feed_snapshots.items()):
+            if snapshot.get("metadata", {}).get("profile_id") == profile_id:
+                del feed_snapshots[snapshot_id]
     return {"ok": True, "deleted": deleted_events + deleted_feedback + deleted_legacy + deleted_exposures}
 
 
 @app.post("/api/articles/{article_id}/click")
-def click(article_id: str, payload: ClickRequest):
+def click(article_id: str, payload: ClickRequest, request: Request = None):
+    if request is not None:
+        authorize_profile(request, payload.profile_id)
+    elif PUBLIC_DEMO_MODE:
+        raise HTTPException(status_code=401, detail="A valid reader session is required")
     article = article_by_id.get(article_id) or _live_article(article_id)
     if article is None:
         raise HTTPException(status_code=404, detail="Article not found")
@@ -913,9 +1196,21 @@ def source_health():
     return get_source_status()
 
 
+@app.get("/api/collection-status")
+def collection_status():
+    return {"categories": _scheduled_collection_status(), "retention_days": 7, "fresh_for_hours": 24}
+
+
 @app.get("/api/engagement")
-def engagement_metrics():
+def engagement_metrics(request: Request = None):
     feedback_types = ("save", "unsave", "hide", "unhide")
+    if PUBLIC_DEMO_MODE:
+        # A cross-reader aggregate would disclose activity from other public sessions.
+        empty = {"served_items": 0, "viewport_exposures": 0, "previewed_items": 0,
+                 "publisher_clicked_items": 0, "feedback_action_counts": {item: 0 for item in feedback_types},
+                 "exposure_rate": None}
+        return {**empty, "surfaces": {name: dict(empty) for name in ("for_you", "headlines", "search")},
+                "position_funnel": [], "note": "Cross-reader engagement aggregates are disabled in public-demo mode."}
     with connect() as db:
         surface_rows = db.execute(
             """SELECT i.surface, COUNT(ii.article_id) AS served_items,
@@ -1019,4 +1314,6 @@ def request_metrics():
     if not samples:
         return {"requests": 0, "p50_ms": None, "p95_ms": None}
     ordered = sorted(samples)
-    return {"requests": len(samples), "p50_ms": round(ordered[int(0.50 * (len(ordered) - 1))], 2), "p95_ms": round(ordered[int(0.95 * (len(ordered) - 1))], 2)}
+    p50 = max(0, math.ceil(0.50 * len(ordered)) - 1)
+    p95 = max(0, math.ceil(0.95 * len(ordered)) - 1)
+    return {"requests": len(samples), "p50_ms": round(ordered[p50], 2), "p95_ms": round(ordered[p95], 2)}

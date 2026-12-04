@@ -11,6 +11,12 @@ services:
     cpus: 2
     pids_limit: 128
     restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/api/ready', timeout=2).read()"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 15s
 
 volumes:
   newsrank-demo-data:

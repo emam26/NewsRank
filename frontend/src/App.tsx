@@ -12,8 +12,15 @@ import {
   searchReviewSummary, updateSearchReviewPair, updateSearchReviewStory,
   type EventLabel, type RelevanceLabel, type SearchReview,
 } from './manualEvaluation'
+import {
+  clearLiveReviews, createLiveReview, labelLiveCandidate, loadLiveReviews, LIVE_INTERESTS,
+  MAX_LIVE_REVIEWS, saveLiveReviews, serializeLiveReviews,
+  type LiveInterest, type LiveLabel, type LiveReview,
+} from './liveRecommendationReview'
 
-const API = import.meta.env.VITE_API_URL || 'http://127.0.0.1:8001'
+const API = import.meta.env.VITE_API_URL ?? 'http://127.0.0.1:8001'
+const PUBLIC_DEMO = import.meta.env.VITE_PUBLIC_DEMO_MODE === 'true'
+const API_CREDENTIALS: RequestCredentials = PUBLIC_DEMO ? 'include' : 'same-origin'
 const categories = ['all', 'world', 'business', 'technology', 'science', 'health', 'sports', 'entertainment'] as const
 type Category = (typeof categories)[number]
 type ReaderTab = 'for-you' | 'headlines'
@@ -62,9 +69,10 @@ type Results = {
   message?: string
 }
 type Health = {
-  status?: string; readiness?: string; model_loaded?: boolean; live_ranker_enabled?: boolean
+  status?: string; model_loaded?: boolean; live_ranker_enabled?: boolean
   feature_contract_version?: string; model?: { status?: string; reason?: string | null; artifact_id?: string | null; live_ranker_enabled?: boolean; live_ranker_reason?: string }
 }
+type Readiness = { status?: string; database?: string; schema_version?: number; public_demo?: boolean }
 type Metrics = { requests?: number; p50_ms?: number | null; p95_ms?: number | null }
 type LoadTest = {
   available: boolean; status?: string; requests?: number; concurrency?: number; duration_seconds?: number
@@ -77,6 +85,7 @@ type ProviderCheck = {
   status?: 'ok' | 'empty' | 'error'; error_type?: string | null; article_count?: number; newest_story_at?: string | null
 }
 type SourceHealth = { providers: ProviderCheck[]; recent_checks: ProviderCheck[]; history_scope: string }
+type CollectionStatus = { categories: { category: string; status: string; article_count: number; cached_at?: string | null; last_success?: string | null }[]; retention_days: number; fresh_for_hours: number }
 type SurfaceEngagement = {
   served_items: number; viewport_exposures: number; previewed_items: number; publisher_clicked_items: number
   feedback_action_counts: { save: number; unsave: number; hide: number; unhide: number }
@@ -143,7 +152,7 @@ function attachImpression(feed: Feed): Feed {
 
 export default function App() {
   const [profiles, setProfiles] = useState<Profile[]>([])
-  const [profileId, setProfileId] = useState('technology')
+  const [profileId, setProfileId] = useState(PUBLIC_DEMO ? '' : 'technology')
   const [tab, setTab] = useState<ReaderTab>('for-you')
   const [readerPage, setReaderPage] = useState<ReaderPage>('feed')
   const [libraryTab, setLibraryTab] = useState<'saved' | 'history' | 'following'>('saved')
@@ -158,14 +167,18 @@ export default function App() {
   const [savedSearchesByProfile, setSavedSearchesByProfile] = useState<Record<string, SavedSearch[]>>(() => readLocal('newsrank.searches.v1', {}))
   const [followedTopicsByProfile, setFollowedTopicsByProfile] = useState<Record<string, string[]>>(() => readLocal('newsrank.followed-topics.v1', {}))
   const [manualReviews, setManualReviews] = useState<SearchReview[]>(() => loadSearchReviews())
+  const [liveReviews, setLiveReviews] = useState<LiveReview[]>(() => loadLiveReviews())
   const [results, setResults] = useState<Results | null>(null)
   const [health, setHealth] = useState<Health | null>(null)
+  const [readiness, setReadiness] = useState<Readiness | null>(null)
   const [metrics, setMetrics] = useState<Metrics | null>(null)
   const [loadTest, setLoadTest] = useState<LoadTest | null>(null)
   const [sourceHealth, setSourceHealth] = useState<SourceHealth | null>(null)
+  const [collectionStatus, setCollectionStatus] = useState<CollectionStatus | null>(null)
   const [engagement, setEngagement] = useState<Engagement | null>(null)
   const [resultsStatus, setResultsStatus] = useState<LoadStatus>('loading')
   const [healthStatus, setHealthStatus] = useState<LoadStatus>('loading')
+  const [readinessStatus, setReadinessStatus] = useState<LoadStatus>('loading')
   const [metricsStatus, setMetricsStatus] = useState<LoadStatus>('loading')
   const [refreshing, setRefreshing] = useState(false)
   const [refreshingFeed, setRefreshingFeed] = useState(false)
@@ -207,6 +220,7 @@ export default function App() {
   const routeKey = workspace === 'studio' ? `studio-${studioPage}` : `reader-${readerPage}`
 
   const loadFeed = useCallback(async (options: { forceRefresh?: boolean; previousIds?: Set<string> } = {}) => {
+    if (!profileId) return
     const { forceRefresh = false, previousIds = new Set<string>() } = options
     const requestId = ++requestCount.current
     loadingMoreRef.current = false; setLoadingMore(false); setLoadMoreError('')
@@ -226,7 +240,7 @@ export default function App() {
       if (preferredTopics.length) params.set('preferred_topics', preferredTopics.join(','))
       const hiddenIds = hiddenByProfile[profileId] || []
       if (hiddenIds.length) params.set('hidden_ids', hiddenIds.join(','))
-      const response = await fetch(`${API}/api/feed?${params}`, { cache: forceRefresh ? 'no-store' : 'default' })
+      const response = await fetch(`${API}/api/feed?${params}`, { cache: forceRefresh ? 'no-store' : 'default', credentials: API_CREDENTIALS })
       if (!response.ok) throw new Error('Could not load the feed.')
       const nextFeed = attachImpression(await response.json() as Feed)
       if (requestId === requestCount.current) {
@@ -268,7 +282,7 @@ export default function App() {
       if (preferredTopics.length) params.set('preferred_topics', preferredTopics.join(','))
       const hiddenIds = hiddenByProfile[profileId] || []
       if (hiddenIds.length) params.set('hidden_ids', hiddenIds.join(','))
-      const response = await fetch(`${API}/api/feed?${params}`, { cache: 'no-store' })
+      const response = await fetch(`${API}/api/feed?${params}`, { cache: 'no-store', credentials: API_CREDENTIALS })
       if (!response.ok) {
         if (response.status === 410) throw new Error('This feed expired. Refresh the feed to continue.')
         throw new Error('Could not load more headlines. Try again.')
@@ -289,6 +303,7 @@ export default function App() {
   }, [profileId, tab, category, preferencesByProfile, followedTopicsByProfile, hiddenByProfile])
 
   const loadHistory = useCallback(async () => {
+    if (!profileId) return
     setHistoryStatus('loading')
     try {
       const result = await fetchJson<HistoryResponse>(`/api/history?profile_id=${profileId}`)
@@ -298,17 +313,20 @@ export default function App() {
 
   const refreshEvidence = useCallback(async () => {
     setRefreshing(true)
-    setResultsStatus('loading'); setHealthStatus('loading'); setMetricsStatus('loading')
-    const [r, h, m, l, s, e] = await Promise.allSettled([
-      fetchJson<Results>('/api/results'), fetchJson<Health>('/api/health'), fetchJson<Metrics>('/api/metrics'),
+    setResultsStatus('loading'); setHealthStatus('loading'); setReadinessStatus('loading'); setMetricsStatus('loading')
+    const [r, h, ready, m, l, s, e, c] = await Promise.allSettled([
+      fetchJson<Results>('/api/results'), fetchJson<Health>('/api/health'), fetchJson<Readiness>('/api/ready'), fetchJson<Metrics>('/api/metrics'),
       fetchJson<LoadTest>('/api/load-test'), fetchJson<SourceHealth>('/api/source-health'), fetchJson<Engagement>('/api/engagement'),
+      fetchJson<CollectionStatus>('/api/collection-status'),
     ])
     if (r.status === 'fulfilled') { setResults(r.value); setResultsStatus('ready') } else { setResults(null); setResultsStatus('error') }
     if (h.status === 'fulfilled') { setHealth(h.value); setHealthStatus('ready') } else { setHealth(null); setHealthStatus('error') }
+    if (ready.status === 'fulfilled') { setReadiness(ready.value); setReadinessStatus('ready') } else { setReadiness(null); setReadinessStatus('error') }
     if (m.status === 'fulfilled') { setMetrics(m.value); setMetricsStatus('ready') } else { setMetrics(null); setMetricsStatus('error') }
     if (l.status === 'fulfilled') setLoadTest(l.value)
     if (s.status === 'fulfilled') setSourceHealth(s.value)
     if (e.status === 'fulfilled') setEngagement(e.value)
+    if (c.status === 'fulfilled') setCollectionStatus(c.value)
     setRefreshing(false)
   }, [])
 
@@ -323,8 +341,24 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem('newsrank.manual-reviews.v1', JSON.stringify(manualReviews.slice(0, MAX_MANUAL_REVIEWS)))
   }, [manualReviews])
+  useEffect(() => { saveLiveReviews(liveReviews) }, [liveReviews])
   useEffect(() => {
-    fetch(`${API}/api/profiles`).then((response) => response.json()).then(setProfiles).catch(() => setError('The NewsRank API is not responding.'))
+    const initializeReader = async () => {
+      try {
+        if (PUBLIC_DEMO) {
+          const response = await fetch(`${API}/api/session`, { method: 'POST', credentials: API_CREDENTIALS })
+          const body = await response.json()
+          if (!response.ok || body.mode !== 'public_demo' || !body.profile?.id) throw new Error('Public reader session unavailable')
+          setProfiles([body.profile])
+          setProfileId(body.profile.id)
+        } else {
+          const response = await fetch(`${API}/api/profiles`, { credentials: API_CREDENTIALS })
+          if (!response.ok) throw new Error('Profiles unavailable')
+          setProfiles(await response.json())
+        }
+      } catch { setError('The NewsRank API is not responding. Start the backend and try again.') }
+    }
+    void initializeReader()
     void refreshEvidence()
   }, [refreshEvidence])
   useEffect(() => { void loadFeed() }, [loadFeed])
@@ -356,7 +390,7 @@ export default function App() {
     setSearchQuery(normalizedQuery); setSearchTimespan(timespan); setSearching(true); setSearchError(''); setSearchResults(null); setSearchResultsQuery('')
     try {
       const response = await fetch(`${API}/api/search`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, credentials: API_CREDENTIALS,
         body: JSON.stringify({ query: normalizedQuery, profile_id: profileId, country: country || null, timespan, refresh: forceRefresh }),
         cache: 'no-store',
       })
@@ -378,7 +412,7 @@ export default function App() {
   function recordEvent(articleId: string, eventType: 'preview_open' | 'publisher_click', impressionId = selectedImpressionId) {
     if (!impressionId) return Promise.reject(new Error('No feed impression is available.'))
     return fetch(`${API}/api/events`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, credentials: API_CREDENTIALS,
       body: JSON.stringify({ event_id: crypto.randomUUID(), impression_id: impressionId, profile_id: profileId, article_id: articleId, event_type: eventType }),
       keepalive: eventType === 'publisher_click',
     })
@@ -386,14 +420,14 @@ export default function App() {
   function recordFeedback(articleId: string, eventType: 'save' | 'unsave' | 'hide' | 'unhide', impressionId?: string) {
     if (!impressionId) return
     void fetch(`${API}/api/events`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, credentials: API_CREDENTIALS,
       body: JSON.stringify({ event_id: crypto.randomUUID(), impression_id: impressionId, profile_id: profileId, article_id: articleId, event_type: eventType }),
     }).catch(() => undefined)
   }
   function recordExposure(articleId: string, impressionId: string) {
     if (!impressionId) return
     void fetch(`${API}/api/exposures`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, credentials: API_CREDENTIALS,
       body: JSON.stringify({ event_id: crypto.randomUUID(), impression_id: impressionId, profile_id: profileId, article_id: articleId }),
       keepalive: true,
     }).catch(() => undefined)
@@ -405,7 +439,7 @@ export default function App() {
       const response = await recordEvent(story.id, 'preview_open', impressionId)
       if (!response.ok) throw new Error()
       setNotice('Preview opening recorded. This does not mean the article was read.')
-      void loadHistory(); void fetch(`${API}/api/profiles`).then((r) => r.json()).then(setProfiles)
+      void loadHistory(); void fetch(`${API}/api/profiles`, { credentials: API_CREDENTIALS }).then((r) => r.json()).then(setProfiles)
     } catch { setNotice('Preview is available, but the history update could not be recorded.') }
   }
   function toggleSaved(story: Story, impressionId = story.impression_id || feed?.impression_id) {
@@ -423,10 +457,10 @@ export default function App() {
   }
   async function clearHistory() {
     try {
-      const response = await fetch(`${API}/api/history?profile_id=${profileId}`, { method: 'DELETE' })
+      const response = await fetch(`${API}/api/history?profile_id=${profileId}`, { method: 'DELETE', credentials: API_CREDENTIALS })
       if (!response.ok) throw new Error()
       await loadHistory()
-      const updated = await fetch(`${API}/api/profiles`).then((r) => r.json())
+      const updated = await fetch(`${API}/api/profiles`, { credentials: API_CREDENTIALS }).then((r) => r.json())
       setProfiles(updated); setNotice('This profile’s local interactions, save/hide feedback, and viewport exposure records were cleared.')
     } catch { setNotice('History could not be cleared. Check that the API is available.') }
   }
@@ -486,13 +520,29 @@ export default function App() {
     if (manualReviews.length && window.confirm('Delete all locally saved Search and related-coverage review snapshots?')) setManualReviews([])
   }
 
+  function exportLiveReviews() {
+    if (!liveReviews.length) return
+    const blob = new Blob([serializeLiveReviews(liveReviews)], { type: 'application/json' })
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url; link.download = 'newsrank-live-relevance-review.json'; link.click()
+    URL.revokeObjectURL(url)
+  }
+
+  function clearLiveReviewData() {
+    if (liveReviews.length && window.confirm('Delete all browser-local live relevance review snapshots?')) {
+      setLiveReviews([]); clearLiveReviews()
+    }
+  }
+
   if (workspace === 'studio') return <ModelStudio
     page={studioPage} setPage={(page) => { setStudioPage(page); setStudioMenuOpen(false) }} menuOpen={studioMenuOpen}
     setMenuOpen={setStudioMenuOpen} onOpenReader={() => setWorkspace('reader')} onRefresh={() => { void refreshEvidence() }}
     onRefreshFeed={() => { void loadFeed({ forceRefresh: true }); void refreshEvidence() }} refreshing={refreshing} headingRef={headingRef}
     feed={feed} results={results} resultsStatus={resultsStatus} health={health} healthStatus={healthStatus}
-    metrics={metrics} metricsStatus={metricsStatus} loadTest={loadTest} sourceHealth={sourceHealth} engagement={engagement}
+    readiness={readiness} readinessStatus={readinessStatus} metrics={metrics} metricsStatus={metricsStatus} loadTest={loadTest} sourceHealth={sourceHealth} collectionStatus={collectionStatus} engagement={engagement}
     manualReviews={manualReviews} setManualReviews={setManualReviews} onExportManualReviews={exportManualReviews} onClearManualReviews={clearManualReviews}
+    liveReviews={liveReviews} setLiveReviews={setLiveReviews} onExportLiveReviews={exportLiveReviews} onClearLiveReviews={clearLiveReviewData}
   />
 
   const pageTitle = readerPage === 'preferences' ? 'Reading preferences' : readerPage === 'search' ? 'Search news.' : readerPage === 'library' ? 'My library' : tab === 'headlines' ? 'Explore the headlines.' : 'Good reading starts here.'
@@ -799,19 +849,22 @@ function StateCard({ title, message, action, onAction, loading, error }: { title
   return <div className={`state-card${error ? ' is-error' : ''}`} role={error ? 'alert' : loading ? 'status' : undefined}>{loading && <LoaderCircle size={19} className="spin" />}<div><strong>{title}</strong><p>{message}</p>{action && <button className="rail-link" onClick={onAction}>{action} <ArrowRight size={14} /></button>}</div></div>
 }
 
-function ModelStudio({ page, setPage, menuOpen, setMenuOpen, onOpenReader, onRefresh, onRefreshFeed, refreshing, headingRef, feed, results, resultsStatus, health, healthStatus, metrics, metricsStatus, loadTest, sourceHealth, engagement, manualReviews, setManualReviews, onExportManualReviews, onClearManualReviews }: {
+function ModelStudio({ page, setPage, menuOpen, setMenuOpen, onOpenReader, onRefresh, onRefreshFeed, refreshing, headingRef, feed, results, resultsStatus, health, healthStatus, readiness, readinessStatus, metrics, metricsStatus, loadTest, sourceHealth, collectionStatus, engagement, manualReviews, setManualReviews, onExportManualReviews, onClearManualReviews, liveReviews, setLiveReviews, onExportLiveReviews, onClearLiveReviews }: {
   page: StudioPage; setPage: (page: StudioPage) => void; menuOpen: boolean; setMenuOpen: (open: boolean) => void
   onOpenReader: () => void; onRefresh: () => void; onRefreshFeed: () => void; refreshing: boolean; headingRef: RefObject<HTMLHeadingElement>
   feed: Feed | null; results: Results | null; resultsStatus: LoadStatus; health: Health | null; healthStatus: LoadStatus
-  metrics: Metrics | null; metricsStatus: LoadStatus; loadTest: LoadTest | null; sourceHealth: SourceHealth | null; engagement: Engagement | null
+  readiness: Readiness | null; readinessStatus: LoadStatus
+  metrics: Metrics | null; metricsStatus: LoadStatus; loadTest: LoadTest | null; sourceHealth: SourceHealth | null; collectionStatus: CollectionStatus | null; engagement: Engagement | null
   manualReviews: SearchReview[]; setManualReviews: Dispatch<SetStateAction<SearchReview[]>>
   onExportManualReviews: () => void; onClearManualReviews: () => void
+  liveReviews: LiveReview[]; setLiveReviews: Dispatch<SetStateAction<LiveReview[]>>
+  onExportLiveReviews: () => void; onClearLiveReviews: () => void
 }) {
   const title = navItems.find((item) => item.id === page)?.label || 'Overview'
   const source = sourceName(feed?.source_mode)
   const modelState = healthStatus === 'error' ? 'Unavailable' : healthStatus === 'loading' ? 'Checking' : health?.model_loaded ? 'Loaded · demo only' : 'Not loaded'
   const reportState = resultsStatus === 'error' ? 'Unavailable' : results?.available ? 'Attached' : resultsStatus === 'loading' ? 'Checking' : 'Not attached'
-  const apiState = healthStatus === 'error' ? 'Unavailable' : health?.status === 'ok' ? 'Ready' : healthStatus === 'loading' ? 'Checking' : 'Not reported'
+  const apiState = readinessStatus === 'error' ? 'Unavailable' : readinessStatus === 'loading' ? 'Checking' : readiness?.status === 'ready' ? 'Ready' : 'Not ready'
   return <div className="studio-app">
     <PrototypeNote>LOCAL NEWS DEMO · Evidence shown only when supplied by the connected NewsRank API</PrototypeNote>
     <div className="studio-shell">
@@ -831,9 +884,9 @@ function ModelStudio({ page, setPage, menuOpen, setMenuOpen, onOpenReader, onRef
           </div>
           {page === 'overview' && <OverviewScreen feed={feed} source={source} modelState={modelState} reportState={reportState} apiState={apiState} metrics={metrics} metricsStatus={metricsStatus} results={results} loadTest={loadTest} engagement={engagement} onInspect={() => setPage('ranking')} />}
           {page === 'ranking' && <RankingScreen feed={feed} />}
-          {page === 'evaluations' && <EvaluationScreen results={results} status={resultsStatus} manualReviews={manualReviews} setManualReviews={setManualReviews} onExportManualReviews={onExportManualReviews} onClearManualReviews={onClearManualReviews} />}
-          {page === 'sources' && <SourcesScreen feed={feed} refreshing={refreshing} sourceHealth={sourceHealth} />}
-          {page === 'serving' && <ServingScreen feed={feed} health={health} healthStatus={healthStatus} apiState={apiState} modelState={modelState} metrics={metrics} metricsStatus={metricsStatus} loadTest={loadTest} onRefresh={onRefresh} refreshing={refreshing} />}
+          {page === 'evaluations' && <EvaluationScreen feed={feed} results={results} status={resultsStatus} manualReviews={manualReviews} setManualReviews={setManualReviews} onExportManualReviews={onExportManualReviews} onClearManualReviews={onClearManualReviews} liveReviews={liveReviews} setLiveReviews={setLiveReviews} onExportLiveReviews={onExportLiveReviews} onClearLiveReviews={onClearLiveReviews} />}
+          {page === 'sources' && <SourcesScreen feed={feed} refreshing={refreshing} sourceHealth={sourceHealth} collectionStatus={collectionStatus} />}
+          {page === 'serving' && <ServingScreen feed={feed} health={health} healthStatus={healthStatus} readiness={readiness} apiState={apiState} modelState={modelState} metrics={metrics} metricsStatus={metricsStatus} loadTest={loadTest} onRefresh={onRefresh} refreshing={refreshing} />}
         </main>
       </div>
     </div>
@@ -950,9 +1003,61 @@ function ManualEvaluationWorkspace({ reviews, setReviews, onExport, onClear }: {
   </section>
 }
 
-function EvaluationScreen({ results, status, manualReviews, setManualReviews, onExportManualReviews, onClearManualReviews }: {
-  results: Results | null; status: LoadStatus; manualReviews: SearchReview[]; setManualReviews: Dispatch<SetStateAction<SearchReview[]>>
+function LiveRecommendationReview({ feed, reviews, setReviews, onExport, onClear }: {
+  feed: Feed | null; reviews: LiveReview[]; setReviews: Dispatch<SetStateAction<LiveReview[]>>
+  onExport: () => void; onClear: () => void
+}) {
+  const [interest, setInterest] = useState<LiveInterest>('world')
+  const [activeId, setActiveId] = useState(reviews[0]?.id || '')
+  const review = reviews.find((item) => item.id === activeId) || reviews[0]
+  const liveFeedAvailable = !!feed && ['live', 'live_cached'].includes(feed.source_mode) && feed.articles.length > 0
+
+  useEffect(() => {
+    if (!reviews.some((item) => item.id === activeId)) setActiveId(reviews[0]?.id || '')
+  }, [reviews, activeId])
+
+  function capture() {
+    if (!feed || !liveFeedAvailable) return
+    try {
+      const snapshot = createLiveReview({ source_mode: feed.source_mode, articles: feed.articles }, interest)
+      setReviews((current) => [snapshot, ...current].slice(0, MAX_LIVE_REVIEWS))
+      setActiveId(snapshot.id)
+    } catch { /* The current feed may contain no usable headlines. */ }
+  }
+
+  return <section className="studio-card manual-review-workspace" data-testid="live-recommendation-review">
+    <PanelTitle title="Blinded reader relevance review" subtitle="Rate a small shuffled sample of current headlines for a chosen interest" />
+    <p className="review-local-note">Headlines are shuffled and the source ranking and original positions are hidden in this review. Your labels stay in this browser; they are separate from clicks and never change the feed. This reviews the active feed only; it does not compare two ranking models.</p>
+    <div className="manual-review-toolbar">
+      <label>Reader interest<select aria-label="Reader interest" value={interest} onChange={(event) => setInterest(event.target.value as LiveInterest)}>
+        {Object.entries(LIVE_INTERESTS).map(([key, prompt]) => <option key={key} value={key}>{capitalize(key)} · {prompt}</option>)}
+      </select></label>
+      <div><button className="button secondary" onClick={capture} disabled={!liveFeedAvailable}>Create shuffled review</button>
+        <button className="button secondary" onClick={onExport} disabled={!reviews.length}><Database size={14} />Export judgments</button>
+        <button className="button text-action" onClick={onClear} disabled={!reviews.length}>Clear review data</button></div>
+    </div>
+    {!liveFeedAvailable && <p className="evidence-caption">Open a current live or cached headline feed first. Sample demo stories are not included in this relevance review.</p>}
+    {!!reviews.length && <label className="review-snapshot-select">Review snapshot<select aria-label="Live review snapshot" value={review?.id || ''} onChange={(event) => setActiveId(event.target.value)}>
+      {reviews.map((item) => <option key={item.id} value={item.id}>{capitalize(item.interest)} · {formatDateTime(item.captured_at)}</option>)}
+    </select></label>}
+    {!review ? <StateCard title="No live review captured" message="Choose a reader interest and create a review from the current live feed. Judgments are never filled in automatically." /> : <>
+      <div className="review-section-heading"><div><h3>{capitalize(review.interest)} reader interest</h3><p>{LIVE_INTERESTS[review.interest]}</p></div><span>{review.candidates.filter((item) => item.relevance !== null).length}/{review.candidates.length} labeled</span></div>
+      <div className="review-story-list">{review.candidates.map((candidate, index) => <article className="review-story" data-testid="live-review-candidate" key={candidate.token}>
+        <span className="review-rank">{index + 1}</span><div className="review-story-copy"><span>Shuffled candidate</span><strong>{candidate.title}</strong></div>
+        <div className="review-choice-group" role="group" aria-label={`Interest relevance for candidate ${index + 1}`}>
+          {([['0', 'Unrelated', 0], ['1', 'Partial', 1], ['2', 'Direct', 2]] as const).map(([score, label, value]) => <button key={score} aria-pressed={candidate.relevance === value} className={candidate.relevance === value ? 'selected' : ''} onClick={() => setReviews((current) => current.map((item) => item.id === review.id ? labelLiveCandidate(item, candidate.token, value as LiveLabel) : item))}>{score} · {label}</button>)}
+        </div>
+      </article>)}</div>
+      <p className="evidence-caption">Review created {formatDateTime(review.captured_at)}. Candidate labels are exploratory judgments from the person using this browser. Exported files include the hidden position mapping for later offline analysis.</p>
+    </>}
+  </section>
+}
+
+function EvaluationScreen({ feed, results, status, manualReviews, setManualReviews, onExportManualReviews, onClearManualReviews, liveReviews, setLiveReviews, onExportLiveReviews, onClearLiveReviews }: {
+  feed: Feed | null; results: Results | null; status: LoadStatus; manualReviews: SearchReview[]; setManualReviews: Dispatch<SetStateAction<SearchReview[]>>
   onExportManualReviews: () => void; onClearManualReviews: () => void
+  liveReviews: LiveReview[]; setLiveReviews: Dispatch<SetStateAction<LiveReview[]>>
+  onExportLiveReviews: () => void; onClearLiveReviews: () => void
 }) {
   const metric = (name: string, key: 'auc' | 'mrr' | 'ndcg_at_5' | 'ndcg_at_10') => results?.models?.[name]?.[key]
   const deltaPopularity = (name: string, key: 'ndcg_at_10') => name === 'recent_popularity' ? (metric(name, key) == null ? null : 0) : results?.delta_vs_recent_popularity?.[name]?.[key]
@@ -973,7 +1078,9 @@ function EvaluationScreen({ results, status, manualReviews, setManualReviews, on
   const eligible = retrieval?.eligible_clicked_items
   const clicked = retrieval?.clicked_items
   const slices = results?.simulations
-  return <><ManualEvaluationWorkspace reviews={manualReviews} setReviews={setManualReviews} onExport={onExportManualReviews} onClear={onClearManualReviews} /><ResearchEvidence api={API} />
+  return <><ManualEvaluationWorkspace reviews={manualReviews} setReviews={setManualReviews} onExport={onExportManualReviews} onClear={onClearManualReviews} />
+    <LiveRecommendationReview feed={feed} reviews={liveReviews} setReviews={setLiveReviews} onExport={onExportLiveReviews} onClear={onClearLiveReviews} />
+    <ResearchEvidence api={API} />
     <EvidenceBanner>{status === 'error' ? 'The evaluation endpoint could not be reached, so the local report state is unknown.' : available ? 'Values below are read from the local evaluation report.' : 'No measured MIND evaluation file is attached. Blank cells mean unmeasured or unavailable, not zero performance.'} Offline replay does not establish causal online lift.</EvidenceBanner>
     <section className="studio-stat-grid"><StatCard label="Dataset" value={results?.dataset || 'MIND-small'} detail="Research scope · user accepts the dataset license" icon={Database} /><StatCard label="nDCG@10" value={available ? formatMetric(metric('lightgbm_lambdarank', 'ndcg_at_10')) : '—'} detail={available ? 'Measured LightGBM LambdaRank' : 'No measured report attached'} icon={BarChart3} /><StatCard label="MRR" value={available ? formatMetric(metric('lightgbm_lambdarank', 'mrr')) : '—'} detail={available ? `${results?.holdout_impressions?.toLocaleString() || '—'} holdout impressions` : 'No measured report attached'} icon={Activity} /><StatCard label="Recall@100" value={available ? formatMetric(retrieval?.clicked_item_recall_at_100) : '—'} detail={available ? `${retrieval?.sampled_impressions ?? 0} sampled impressions · eligible clicks ${eligible ?? 0}/${clicked ?? 0} (${formatPercent(retrieval?.eligible_fraction)} eligible)` : 'No measured report attached'} icon={Eye} /></section>
     {status === 'loading' && <StateCard title="Checking for measured results" message="Reading the local evaluation report." loading />}{status === 'error' && <StateCard title="Evaluation unavailable" message="The results endpoint could not be reached." error />}
@@ -985,26 +1092,34 @@ function EvaluationScreen({ results, status, manualReviews, setManualReviews, on
   </>
 }
 
-function SourcesScreen({ feed, refreshing, sourceHealth }: { feed: Feed | null; refreshing: boolean; sourceHealth: SourceHealth | null }) {
+function SourcesScreen({ feed, refreshing, sourceHealth, collectionStatus }: { feed: Feed | null; refreshing: boolean; sourceHealth: SourceHealth | null; collectionStatus: CollectionStatus | null }) {
   const currentProviders = [...new Set((feed?.articles || []).map((item) => item.provider_name || item.source_name).filter(Boolean))] as string[]
   const latestChecks = sourceHealth?.providers || []
   return <><EvidenceBanner>{refreshing ? 'Checking connected providers now.' : 'Per-provider results and recent checks come from this running API process. Provider names are shown without keys or feed URLs.'}</EvidenceBanner>
     <section className="studio-stat-grid"><StatCard label="Current providers" value={`${currentProviders.length}`} detail={currentProviders.join(', ') || 'No publisher source in the current response'} icon={Database} /><StatCard label="Current feed mode" value={sourceName(feed?.source_mode)} detail={feed?.source_message || 'Feed not loaded'} icon={Activity} /><StatCard label="Current headlines" value={`${feed?.articles.length || 0}`} detail="Stories returned in the latest feed response" icon={Layers} /></section>
     <section className="studio-card"><PanelTitle title="Provider health" subtitle="Latest check, recent success rate, and timing" /><div className="data-table-wrap"><table><thead><tr><th>Provider</th><th>Configuration</th><th>Latest result</th><th>Category</th><th>Stories</th><th>Recent p50</th><th>Recent success</th><th>Checked</th></tr></thead><tbody>{latestChecks.map((provider) => <tr key={provider.provider}><td><strong>{provider.provider}</strong></td><td>{provider.configured ? 'Configured' : 'Not configured'}{provider.feed_count ? ` · ${provider.feed_count} feeds` : ''}</td><td><span className={`table-badge ${provider.status === 'ok' ? 'good' : provider.status === 'error' ? 'neutral' : ''}`}>{!provider.configured ? 'Not configured' : provider.status || 'Not checked'}{provider.error_type ? ` · ${provider.error_type}` : ''}</span></td><td>{provider.category || '—'}</td><td>{provider.article_count ?? '—'}</td><td>{provider.p50_latency_ms == null ? '—' : formatMilliseconds(provider.p50_latency_ms)}</td><td>{provider.success_rate == null ? '—' : formatPercent(provider.success_rate)} ({provider.checks})</td><td>{provider.checked_at ? formatDateTime(provider.checked_at) : '—'}</td></tr>)}</tbody></table></div><p className="evidence-caption">{sourceHealth?.history_scope || 'No provider status report is available.'} Error types are recorded without request URLs or credentials.</p></section>
+    <CollectionCachePanel status={collectionStatus} />
     <section className="studio-card lower-panels"><PanelTitle title="Recent provider checks" subtitle="Source timestamps are publisher reported except GDELT, which records first-seen time" /><div className="data-table-wrap"><table><thead><tr><th>Provider</th><th>Category</th><th>Result</th><th>Articles</th><th>Newest timestamp</th><th>Latency</th><th>Error type</th></tr></thead><tbody>{(sourceHealth?.recent_checks || []).slice(0, 15).map((check, index) => <tr key={`${check.provider}-${check.checked_at}-${index}`}><td>{check.provider}</td><td>{check.category}</td><td>{check.status}</td><td>{check.article_count ?? 0}</td><td>{check.newest_story_at ? formatDateTime(check.newest_story_at) : '—'}</td><td>{formatMilliseconds(check.latency_ms)}</td><td>{check.error_type || '—'}</td></tr>)}</tbody></table></div><p className="evidence-caption">This recent-check list is in memory and clears when the local API restarts. It does not claim that sources independently verify one another.</p></section>
     <div className="studio-two-col lower-panels"><section className="studio-card"><PanelTitle title="Source handling" subtitle="Current project boundaries" /><KeyValue label="GDELT" value="No-key discovery; timestamps mean first seen" /><KeyValue label="FreeNewsApi.io" value="Optional backend key; article bodies discarded" /><KeyValue label="GNews / RSS" value="Optional backend sources" /><KeyValue label="Article rights" value="Publisher terms apply to headlines and images" /></section><section className="studio-card"><PanelTitle title="Current feed" subtitle="Most recent response" /><KeyValue label="Feed served" value={feed?.served_at ? formatDateTime(feed.served_at) : 'Not reported'} /><KeyValue label="Catalog storage" value="SQLite impression metadata; process-local source status" /><KeyValue label="Provider timestamp" value="Publisher reported except GDELT first-seen time" /></section></div>
   </>
 }
 
-function ServingScreen({ feed, health, healthStatus, apiState, modelState, metrics, metricsStatus, loadTest, onRefresh, refreshing }: {
-  feed: Feed | null; health: Health | null; healthStatus: LoadStatus; apiState: string; modelState: string
+function CollectionCachePanel({ status }: { status: CollectionStatus | null }) {
+  return <section className="studio-card"><PanelTitle title="Scheduled GDELT cache" subtitle="Local collection metadata can serve as a global feed fallback when live sources fail" />
+    <p className="evidence-caption">Fresh for {status?.fresh_for_hours ?? 24} hours · Retained for {status?.retention_days ?? 7} days. The collector runs only when started manually; no scheduler is running.</p>
+    <div className="data-table-wrap"><table><thead><tr><th>Category</th><th>Cache state</th><th>Headlines</th><th>Last item collected</th><th>Last successful run</th></tr></thead><tbody>{(status?.categories || []).map((item) => <tr key={item.category}><td>{capitalize(item.category)}</td><td>{item.status === 'fresh' ? 'Fresh cache' : item.status === 'stale' ? 'Stale cache' : item.status === 'empty' ? 'No cache' : item.status}</td><td>{item.article_count}</td><td>{item.cached_at ? formatDateTime(item.cached_at) : '—'}</td><td>{item.last_success ? formatDateTime(item.last_success) : '—'}</td></tr>)}</tbody></table></div>
+  </section>
+}
+
+function ServingScreen({ feed, health, healthStatus, readiness, apiState, modelState, metrics, metricsStatus, loadTest, onRefresh, refreshing }: {
+  feed: Feed | null; health: Health | null; healthStatus: LoadStatus; readiness: Readiness | null; apiState: string; modelState: string
   metrics: Metrics | null; metricsStatus: LoadStatus; loadTest: LoadTest | null; onRefresh: () => void; refreshing: boolean
 }) {
   const latency = metricsStatus === 'ready'
   return <><EvidenceBanner>The API reports local readiness and a process-local rolling latency summary. It does not expose production uptime or per-request latency traces.</EvidenceBanner>
-    <section className="studio-stat-grid"><StatCard label="Live readiness" value={apiState} detail={`Health endpoint: ${health?.status || (healthStatus === 'error' ? 'unavailable' : 'not reported')}`} icon={ShieldCheck} /><StatCard label="Loaded ranker" value={modelState} detail={health?.model?.reason || 'Artifact load does not enable live headline inference'} icon={Cpu} /><StatCard label="Serving fallback" value={feed?.ranking_mode || 'Not measured'} detail={feed?.ranking_fallback_reason || 'Current reader response mode'} icon={Layers} /><StatCard label="Current errors" value="—" detail="No rolling error counter is exposed" icon={Activity} /></section>
+    <section className="studio-stat-grid"><StatCard label="Storage readiness" value={apiState} detail={`${readiness?.database || 'Database'} · schema ${readiness?.schema_version ?? 'unknown'}`} icon={ShieldCheck} /><StatCard label="Loaded ranker" value={modelState} detail={health?.model?.reason || 'Artifact load does not enable live headline inference'} icon={Cpu} /><StatCard label="Serving fallback" value={feed?.ranking_mode || 'Not measured'} detail={feed?.ranking_fallback_reason || 'Current reader response mode'} icon={Layers} /><StatCard label="Current errors" value="—" detail="No rolling error counter is exposed" icon={Activity} /></section>
     <section className="studio-card"><PanelTitle title="Local load test" subtitle="Read from the ignored data/results/load_test.json artifact" />{loadTest?.available ? <><div className="metric-grid four"><Metric label="p50" value={formatMilliseconds(loadTest.p50_latency_ms)} /><Metric label="p95" value={formatMilliseconds(loadTest.p95_latency_ms)} /><Metric label="Throughput" value={loadTest.request_rate_per_second == null ? '—' : `${loadTest.request_rate_per_second.toFixed(2)} req/s`} /><Metric label="Error rate" value={loadTest.error_rate == null ? '—' : `${(loadTest.error_rate * 100).toFixed(2)}%`} /></div><p className="footnote">{loadTest.requests} requests · concurrency {loadTest.concurrency} · {loadTest.measurement || 'local run'}</p></> : <p className="footnote">{loadTest?.message || 'No local load-test report is attached.'}</p>}</section>
-    <div className="studio-two-col lower-panels"><section className="studio-card"><PanelTitle title="Endpoint observability" subtitle="Endpoint presence, not uptime monitoring" /><div className="data-table-wrap"><table><thead><tr><th>Endpoint</th><th>Purpose</th><th>Current state</th></tr></thead><tbody><tr><td><code>/api/feed</code></td><td>Reader headlines and impression</td><td>{feed ? 'Responded' : 'Not checked'}</td></tr><tr><td><code>/api/events</code></td><td>Profile interaction events</td><td>Implemented</td></tr><tr><td><code>/api/results</code></td><td>Offline evaluation report</td><td>Implemented</td></tr><tr><td><code>/api/health</code></td><td>Model artifact readiness</td><td>{apiState}</td></tr></tbody></table></div></section><section className="studio-card"><PanelTitle title="Current latency samples" subtitle="Values returned by /api/metrics" badge="PROCESS LOCAL" />{latency ? <div className="metric-grid"><Metric label="Requests in buffer" value={`${metrics?.requests ?? 0}`} /><Metric label="p50" value={formatMilliseconds(metrics?.p50_ms)} /><Metric label="p95" value={formatMilliseconds(metrics?.p95_ms)} /></div> : <p className="footnote">{metricsStatus === 'error' ? 'Metrics endpoint unavailable.' : 'Checking local request samples…'}</p>}<button className="button secondary refresh-evidence" onClick={onRefresh} disabled={refreshing}><RefreshCw size={14} />Refresh evidence</button></section></div>
+    <div className="studio-two-col lower-panels"><section className="studio-card"><PanelTitle title="Endpoint observability" subtitle="Readiness checks storage; health reports model artifacts" /><div className="data-table-wrap"><table><thead><tr><th>Endpoint</th><th>Purpose</th><th>Current state</th></tr></thead><tbody><tr><td><code>/api/feed</code></td><td>Reader headlines and impression</td><td>{feed ? 'Responded' : 'Not checked'}</td></tr><tr><td><code>/api/events</code></td><td>Profile interaction events</td><td>Implemented</td></tr><tr><td><code>/api/results</code></td><td>Offline evaluation report</td><td>Implemented</td></tr><tr><td><code>/api/health</code></td><td>Model artifact status</td><td>{healthStatus === 'ready' ? health?.model?.status || 'Not reported' : healthStatus}</td></tr><tr><td><code>/api/ready</code></td><td>Database and runtime configuration</td><td>{apiState}</td></tr></tbody></table></div></section><section className="studio-card"><PanelTitle title="Current latency samples" subtitle="Values returned by /api/metrics" badge="PROCESS LOCAL" />{latency ? <div className="metric-grid"><Metric label="Requests in buffer" value={`${metrics?.requests ?? 0}`} /><Metric label="p50" value={formatMilliseconds(metrics?.p50_ms)} /><Metric label="p95" value={formatMilliseconds(metrics?.p95_ms)} /></div> : <p className="footnote">{metricsStatus === 'error' ? 'Metrics endpoint unavailable.' : 'Checking local request samples…'}</p>}<button className="button secondary refresh-evidence" onClick={onRefresh} disabled={refreshing}><RefreshCw size={14} />Refresh evidence</button></section></div>
     <section className="studio-card lower-panels"><PanelTitle title="Reliability checklist" subtitle="Before a hosted release" /><Gate title="Validated readiness" detail="Verify loaded artifact and feature contract." state="Required" /><Gate title="Bounded provider refresh" detail="Keep external calls out of the request path." state="Required" /><Gate title="Fallback + error telemetry" detail="Tag endpoint, source mode and model version." state="Required" /><Gate title="Load and rollback tests" detail="Measure warm and cold paths and failure cases." state="Required" /></section>
   </>
 }
@@ -1040,4 +1155,4 @@ function formatMetric(value?: number | null) { return value == null || !Number.i
 function formatDelta(value?: number | null) { return value == null || !Number.isFinite(value) ? '—' : `${value > 0 ? '+' : ''}${value.toFixed(3)}` }
 function formatPercent(value?: number | null) { return value == null || !Number.isFinite(value) ? '—' : `${(value * 100).toFixed(1)}%` }
 function formatMilliseconds(value?: number | null) { return value == null ? '—' : `${value.toFixed(2)} ms` }
-async function fetchJson<T>(path: string): Promise<T> { const response = await fetch(`${API}${path}`); if (!response.ok) throw new Error(`Request failed: ${path}`); return response.json() }
+async function fetchJson<T>(path: string): Promise<T> { const response = await fetch(`${API}${path}`, { credentials: API_CREDENTIALS }); if (!response.ok) throw new Error(`Request failed: ${path}`); return response.json() }

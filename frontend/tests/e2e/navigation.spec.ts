@@ -475,5 +475,11 @@ test('research tables remain inside a horizontal scroll container at mobile widt
     documentWidth: document.documentElement.scrollWidth, viewport: window.innerWidth,
   }))
   expect(dimensions.contentWidth).toBeGreaterThan(dimensions.width)
-  expect(dimensions.documentWidth).toBeLessThanOrEqual(dimensions.viewport + 1)
+  const overflowing = await page.evaluate(() => Array.from(document.querySelectorAll('body *')).flatMap(element => {
+    const bounds = element.getBoundingClientRect()
+    return bounds.right > window.innerWidth + 1 || bounds.left < -1
+      ? [{ tag: element.tagName, className: typeof element.className === 'string' ? element.className : '', left: Math.round(bounds.left), right: Math.round(bounds.right), width: Math.round(bounds.width) }]
+      : []
+  }).slice(0, 12))
+  expect(dimensions.documentWidth, `Horizontal overflow elements: ${JSON.stringify(overflowing)}`).toBeLessThanOrEqual(dimensions.viewport + 1)
 })

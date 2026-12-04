@@ -215,6 +215,20 @@ It reports client-side p50/p95 latency, request rate, and error rate to the term
 
 Observed local run: **200 requests**, concurrency **10**, client-side p50 **15.85 ms**, p95 **34.06 ms**, **540.05 requests/s**, error rate **0%**. This is one run against the local Windows development server.
 
+### Synthetic runtime and local collection
+
+For a reproducible synthetic runtime check of the heuristic, shared feature computation, serving imports, model availability, warm API latency, cold startup, and peak process memory, run from PowerShell:
+
+    python scripts/benchmark_runtime.py
+
+The check makes no provider requests, does not read MIND files, and writes a new report under ignored data/results/runtime_benchmark/<run-id>/. It measures the sample catalog, not production traffic. See docs/DEPLOYMENT_READINESS.md for configuration and deployment limits.
+
+The bounded GDELT collector can be run manually and reused by a future scheduler. It shares the API's SQLite cache; no scheduler is connected:
+
+    python -m newsrank.collect_headlines --category general --category world
+
+It stores allowlisted headline metadata, keeps at most ten results per category, applies a seven-day retention window, and labels entries fresh, stale, or empty. The API uses the cache only as a labeled global-feed fallback when live sources return no headlines. Country-focused feeds never use the unfiltered cache. GET /api/collection-status reports cache freshness and the last successful collection.
+
 ## Candidate retrieval comparison (M3)
 
 After accepting the research terms, run from a clean committed checkout in the existing experiment environment:
@@ -230,6 +244,8 @@ Reports under ignored `data/results/retrieval_comparison/<run-id>/` distinguish 
 ## API
 
 - `GET /api/health`
+- `GET /api/ready` reports database and schema readiness; `GET /api/collection-status` reports collector freshness.
+- `GET /api/research-evidence` returns validated aggregate metrics from the selected local experiment reports.
 - `GET /api/profiles`
 - `GET /api/feed?profile_id=technology&tab=for-you&limit=10`
 - `GET /api/feed?profile_id=new&tab=for-you&limit=10`
@@ -261,3 +277,8 @@ Pop-Location
 ```
 
 The browser test uses stubbed API responses and Playwright Chromium. Install its browser once with `cd frontend; npx playwright install chromium`. The tests cover API event validation, source failure metadata, feed preference behavior, feature calculations and Reader/Studio navigation plus viewport exposure. A MIND score or load result should be reported only after the corresponding pipeline or load command has actually run. These UI and tracking changes do not require model training.
+
+The public-demo session browser check is skipped in the default local-mode suite. To run it explicitly in PowerShell:
+
+    $env:VITE_PUBLIC_DEMO_MODE = "true"
+    npm run test:e2e -- tests/e2e/public-demo-review.spec.ts

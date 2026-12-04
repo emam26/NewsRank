@@ -2,7 +2,7 @@ import json
 import sqlite3
 from datetime import datetime, timedelta, timezone
 
-from newsrank.collect_headlines import collect
+from newsrank.collect_headlines import collect, read_cache
 
 
 def test_collection_upsert_failure_and_retention(tmp_path):
@@ -22,3 +22,43 @@ def test_collection_upsert_failure_and_retention(tmp_path):
     collect(path, fetch=lambda _: [], now=start + timedelta(days=9))
     with sqlite3.connect(path) as db:
         assert db.execute("SELECT count(*) FROM collected_headlines").fetchone()[0] == 0
+
+
+def test_shared_collection_cache_is_deduplicated_and_freshness_labeled(tmp_path):
+    path = tmp_path / "newsrank.sqlite"
+    now = datetime(2026, 12, 4, 6, tzinfo=timezone.utc)
+
+    def fetch(category):
+        return [{"id": f"{category}-1", "title": f"Headline for {category}", "category": "World",
+                 "source_name": "Publisher", "url": "https://publisher.example/story", "provider_name": "GDELT",
+                 "body": "must not persist"}]
+
+    assert collect(path, ["general", "world"], fetch=fetch, now=now) == {"general": "ok", "world": "ok"}
+    fresh = read_cache(path, "world", now=now + timedelta(hours=24))
+    assert fresh["status"] == "fresh"
+    assert len(fresh["articles"]) == 1
+    assert fresh["articles"][0]["collection_categories"] == ["general", "world"]
+    assert "body" not in fresh["articles"][0]
+    stale = read_cache(path, "world", now=now + timedelta(hours=24, seconds=1))
+    assert stale["status"] == "stale"
+    assert read_cache(path, "world", now=now + timedelta(days=8))["status"] == "empty"
+
+
+def test_api_uses_scheduled_cache_only_for_global_failure_and_labels_staleness(tmp_path, monkeypatch):
+    from newsrank import api
+
+    monkeypatch.setattr(api, "DB_PATH", tmp_path / "newsrank.sqlite")
+    api.initialize_db()
+    now = datetime.now(timezone.utc) - timedelta(days=2)
+    story = {"id": "scheduled-story", "title": "Scheduled cache story", "category": "World",
+             "source_name": "Publisher", "url": "https://publisher.example/scheduled", "provider_name": "GDELT"}
+    collect(api.DB_PATH, ["general"], fetch=lambda _category: [story], now=now)
+    monkeypatch.setattr(api, "fetch_headlines", lambda *_args, **_kwargs: ([], "unavailable"))
+
+    fallback = api.feed(profile_id="new", category="all", limit=5)
+    country = api.feed(profile_id="new", category="all", country="BD", limit=5)
+    assert fallback["source_mode"] == "live_cached"
+    assert fallback["articles"][0]["id"] == story["id"]
+    assert "stale scheduled GDELT" in fallback["source_message"]
+    assert country["source_mode"] == "unavailable"
+    assert country["articles"] == []
