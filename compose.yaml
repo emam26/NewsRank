@@ -2,9 +2,15 @@ services:
   api:
     build: .
     ports:
-      - "127.0.0.1:8001:8001"
+      - "127.0.0.1:${NEWSRANK_API_PORT:-8001}:8001"
     environment:
       NEWSRANK_DB_PATH: /app/data/newsrank.db
+      NEWSRANK_PUBLIC_DEMO: ${NEWSRANK_PUBLIC_DEMO:-false}
+      NEWSRANK_SESSION_SECRET: ${NEWSRANK_SESSION_SECRET:-}
+      NEWSRANK_COOKIE_SECURE: ${NEWSRANK_COOKIE_SECURE:-false}
+      NEWSRANK_COOKIE_SAMESITE: ${NEWSRANK_COOKIE_SAMESITE:-lax}
+      NEWSRANK_CORS_ORIGINS: ${NEWSRANK_CORS_ORIGINS:-}
+      NEWSRANK_COLLECTION_INTERVAL_SECONDS: ${NEWSRANK_COLLECTION_INTERVAL_SECONDS:-0}
     volumes:
       - newsrank-demo-data:/app/data
     mem_limit: 1g

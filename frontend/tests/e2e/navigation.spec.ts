@@ -1,4 +1,6 @@
 import { expect, test, type Page } from '@playwright/test'
+
+const apiBase = process.env.VITE_API_URL || 'http://127.0.0.1:8001'
 import { readFile } from 'node:fs/promises'
 
 const smokeFeed = {
@@ -35,7 +37,7 @@ async function stubApi(page: Page, withMore = false, withExposureFlags = false, 
   const feedbackEvents: string[] = []
   const searchRequests: { url: URL; body: Record<string, unknown> }[] = []
   const searchExposureImpressions: string[] = []
-  await page.route('http://127.0.0.1:8001/api/**', async (route) => {
+  await page.route(`${apiBase}/api/**`, async (route) => {
     const { pathname } = new URL(route.request().url())
     const requestUrl = new URL(route.request().url())
     let body: unknown
@@ -416,7 +418,7 @@ const evidenceRun = (models: Record<string, unknown>) => ({
 
 async function openResearchEvidence(page: Page, response: Record<string, unknown>) {
   await stubApi(page)
-  await page.route('http://127.0.0.1:8001/api/research-evidence', route => route.fulfill({
+  await page.route(`${apiBase}/api/research-evidence`, route => route.fulfill({
     status: 200, contentType: 'application/json',
     headers: { 'access-control-allow-origin': '*' }, body: JSON.stringify(response),
   }))

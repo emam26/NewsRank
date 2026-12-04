@@ -5,7 +5,7 @@ The caller must keep the transaction open for the whole migration.
 """
 from datetime import datetime, timezone
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 5
 MIGRATIONS = {
     1: (
         "CREATE TABLE profiles (id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL)",
@@ -30,6 +30,14 @@ MIGRATIONS = {
         "INSERT INTO event_id_registry(event_id, event_kind, impression_id, profile_id, article_id, event_type) SELECT event_id, 'interaction', impression_id, profile_id, article_id, event_type FROM events ON CONFLICT DO NOTHING",
         "INSERT INTO event_id_registry(event_id, event_kind, impression_id, profile_id, article_id, event_type) SELECT event_id, 'feedback', impression_id, profile_id, article_id, event_type FROM feedback_events ON CONFLICT DO NOTHING",
     ),
+    4: (
+        "ALTER TABLE clicks ADD CONSTRAINT clicks_profile_fk FOREIGN KEY (profile_id) REFERENCES profiles(id) ON DELETE CASCADE",
+        "ALTER TABLE impressions ADD CONSTRAINT impressions_profile_fk FOREIGN KEY (profile_id) REFERENCES profiles(id) ON DELETE CASCADE",
+        "ALTER TABLE public_sessions ADD CONSTRAINT public_sessions_profile_fk FOREIGN KEY (profile_id) REFERENCES profiles(id) ON DELETE CASCADE",
+    ),
+    5: (
+        "CREATE TABLE collection_leases (name TEXT PRIMARY KEY, owner TEXT NOT NULL, expires_at TEXT NOT NULL)",
+    ),
 }
 
 
@@ -47,6 +55,14 @@ def migrate_postgresql(db):
     for version in range(len(versions) + 1, SCHEMA_VERSION + 1):
         if version == 3 and db.execute("SELECT 1 FROM events e JOIN feedback_events f ON f.event_id=e.event_id LIMIT 1").fetchone():
             raise RuntimeError("An event ID is already used by both interaction and feedback history")
+        if version == 4:
+            orphan = db.execute(
+                "SELECT 1 FROM clicks c WHERE NOT EXISTS (SELECT 1 FROM profiles p WHERE p.id=c.profile_id) "
+                "UNION ALL SELECT 1 FROM impressions i WHERE NOT EXISTS (SELECT 1 FROM profiles p WHERE p.id=i.profile_id) "
+                "UNION ALL SELECT 1 FROM public_sessions s WHERE NOT EXISTS (SELECT 1 FROM profiles p WHERE p.id=s.profile_id) LIMIT 1"
+            ).fetchone()
+            if orphan:
+                raise RuntimeError("Orphaned reader rows exist; review them before the profile-constraint migration")
         for statement in MIGRATIONS[version]:
             db.execute(statement)
         db.execute("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)",

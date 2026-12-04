@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from threading import Barrier, Lock
 import os
 from urllib.parse import quote, unquote, urlsplit
 from uuid import uuid4
@@ -95,6 +96,91 @@ def test_postgres_api_event_idempotency_concurrency_history_and_restart(postgres
         assert db.execute("SELECT COUNT(*) FROM event_id_registry WHERE profile_id='new'").fetchone()[0] == 0
 
 
+def test_postgres_concurrent_feed_creation_event_and_history_deletion(postgres_api, monkeypatch):
+    story = {"id": "pg-concurrent-story", "title": "Synthetic concurrent story", "category": "World",
+             "url": "https://publisher.example/concurrent", "source_name": "Publisher", "provider_rank": 0}
+    monkeypatch.setattr(api, "fetch_headlines", lambda *_args, **_kwargs: ([story], "live"))
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        feeds = list(pool.map(lambda _: api.feed(profile_id="new", category="all", limit=1), range(8)))
+    impressions = {feed["impression_id"] for feed in feeds}
+    assert len(impressions) == 8
+    assert all(feed["articles"][0]["id"] == story["id"] for feed in feeds)
+
+    impression_id = feeds[0]["impression_id"]
+    event = api.EventRequest(event_id=uuid4(), impression_id=impression_id, profile_id="new",
+                             article_id=story["id"], event_type="preview_open")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        write = pool.submit(api.record_event, event)
+        clear = pool.submit(api.clear_interaction_history, profile_id="new")
+        outcomes = []
+        for future in (write, clear):
+            try:
+                outcomes.append(future.result(timeout=10))
+            except HTTPException as error:
+                outcomes.append(error.status_code)
+    assert any(result == 200 or (isinstance(result, dict) and result.get("ok")) for result in outcomes)
+    with api.connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM events WHERE profile_id='new'").fetchone()[0] == 0
+        assert db.execute("SELECT COUNT(*) FROM impressions i LEFT JOIN profiles p ON p.id=i.profile_id WHERE p.id IS NULL").fetchone()[0] == 0
+        assert db.execute("SELECT COUNT(*) FROM clicks c LEFT JOIN profiles p ON p.id=c.profile_id WHERE p.id IS NULL").fetchone()[0] == 0
+
+
+def test_postgres_profile_delete_cascades_reader_rows(postgres_api):
+    impression_id, article_id = _impression()
+    api.record_event(api.EventRequest(event_id=uuid4(), impression_id=impression_id, profile_id="new",
+                                      article_id=article_id, event_type="preview_open"))
+    with api.connect(write=True) as db:
+        db.execute("INSERT INTO public_sessions VALUES (?, ?, ?, ?)",
+                   ("synthetic-session", "new", "2026-12-05T00:00:00+00:00", "2026-12-04T00:00:00+00:00"))
+        db.execute("DELETE FROM profiles WHERE id='new'")
+    with api.connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM clicks WHERE profile_id='new'").fetchone()[0] == 0
+        assert db.execute("SELECT COUNT(*) FROM impressions WHERE profile_id='new'").fetchone()[0] == 0
+        assert db.execute("SELECT COUNT(*) FROM public_sessions WHERE profile_id='new'").fetchone()[0] == 0
+        assert db.execute("SELECT COUNT(*) FROM events WHERE profile_id='new'").fetchone()[0] == 0
+
+
+def test_postgres_concurrent_session_expiry_and_feed_creation_leaves_no_orphan(postgres_api, monkeypatch):
+    story = {"id": "pg-expiry-story", "title": "Synthetic expiry story", "category": "World",
+             "url": "https://publisher.example/expiry", "source_name": "Publisher", "provider_rank": 0}
+    monkeypatch.setattr(api, "fetch_headlines", lambda *_args, **_kwargs: ([story], "live"))
+    monkeypatch.setattr(api, "PUBLIC_DEMO_MODE", True)
+    monkeypatch.setattr(api, "SESSION_SECRET", b"p" * 32)
+    monkeypatch.setattr(api, "SESSION_TTL_SECONDS", 3600)
+    monkeypatch.setattr(api, "COOKIE_SECURE", True)
+    monkeypatch.setattr(api, "last_public_session_cleanup", 0.0)
+
+    with TestClient(api.app, base_url="https://testserver") as old_reader, TestClient(api.app, base_url="https://testserver") as new_reader:
+        original = old_reader.post("/api/session").json()
+        old_profile = original["profile"]["id"]
+        new_reader.cookies.set(api.SESSION_COOKIE, old_reader.cookies.get(api.SESSION_COOKIE), path="/api")
+        expired = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
+        with api.connect(write=True) as db:
+            db.execute("UPDATE public_sessions SET expires_at=? WHERE profile_id=?", (expired, old_profile))
+        monkeypatch.setattr(api, "last_public_session_cleanup", 0.0)
+        gate = Barrier(2)
+
+        def request_feed():
+            gate.wait(timeout=5)
+            return old_reader.get("/api/feed", params={"profile_id": old_profile}).status_code
+
+        def renew_session():
+            gate.wait(timeout=5)
+            return new_reader.post("/api/session")
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            feed_result = pool.submit(request_feed)
+            renew_result = pool.submit(renew_session)
+            assert feed_result.result(timeout=10) == 401
+            renewed = renew_result.result(timeout=10)
+        assert renewed.status_code == 200
+        assert renewed.json()["profile"]["id"] != old_profile
+        with api.connect() as db:
+            assert db.execute("SELECT COUNT(*) FROM profiles WHERE id=?", (old_profile,)).fetchone()[0] == 0
+            assert db.execute("SELECT COUNT(*) FROM public_sessions WHERE profile_id=?", (old_profile,)).fetchone()[0] == 0
+            assert db.execute("SELECT COUNT(*) FROM impressions WHERE profile_id=?", (old_profile,)).fetchone()[0] == 0
+
+
 def test_postgres_readiness_and_public_session_isolation(postgres_api, monkeypatch):
     story = {"id": "pg-session-story", "title": "Synthetic session story", "category": "World",
              "url": "https://publisher.example/story", "source_name": "Publisher", "provider_rank": 0}
@@ -105,7 +191,7 @@ def test_postgres_readiness_and_public_session_isolation(postgres_api, monkeypat
     monkeypatch.setattr(api, "COOKIE_SECURE", True)
     readiness = api.readiness()
     assert readiness["database"] == "postgresql"
-    assert readiness["schema_version"] == 3
+    assert readiness["schema_version"] == api.EXPECTED_SCHEMA_VERSION == 5
     with TestClient(api.app, base_url="https://testserver") as first, TestClient(api.app, base_url="https://testserver") as second:
         assert first.get("/api/ready").json()["database"] == "postgresql"
         profile_a = first.post("/api/session").json()["profile"]["id"]
@@ -158,3 +244,13 @@ def test_postgres_collector_upsert_freshness_and_retention(postgres_api, monkeyp
         "general": "ok"
     }
     assert collect_headlines.read_cache(api.DB_PATH, "general", now=now + timedelta(days=8))["status"] == "empty"
+
+
+def test_postgres_collection_respects_an_active_database_lease(postgres_api, monkeypatch):
+    now = datetime.now(timezone.utc)
+    with api.connect(write=True) as db:
+        db.execute("INSERT INTO collection_leases(name, owner, expires_at) VALUES (?, ?, ?)",
+                   ("headlines", "another-worker", (now + timedelta(minutes=5)).isoformat()))
+    monkeypatch.setattr(collect_headlines, "_COLLECT_LOCK", Lock())
+    result = collect_headlines.collect(api.DB_PATH, ("general",), fetch=lambda _: pytest.fail("leased provider call ran"), now=now)
+    assert result == {"general": "already_running"}

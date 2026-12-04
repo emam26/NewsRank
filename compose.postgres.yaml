@@ -4,6 +4,13 @@ services:
     environment:
       NEWSRANK_DB_BACKEND: postgresql
       NEWSRANK_DATABASE_URL: ${NEWSRANK_DATABASE_URL:?Set NEWSRANK_DATABASE_URL to the isolated PostgreSQL database}
+      NEWSRANK_ENV: development
+      NEWSRANK_PUBLIC_DEMO: ${NEWSRANK_PUBLIC_DEMO:-true}
+      NEWSRANK_SESSION_SECRET: ${NEWSRANK_SESSION_SECRET:?Set a local session secret for the isolated smoke test}
+      NEWSRANK_COOKIE_SECURE: ${NEWSRANK_COOKIE_SECURE:-false}
+      NEWSRANK_COOKIE_SAMESITE: ${NEWSRANK_COOKIE_SAMESITE:-lax}
+      NEWSRANK_CORS_ORIGINS: ${NEWSRANK_CORS_ORIGINS:-http://127.0.0.1:5176}
+      NEWSRANK_COLLECTION_INTERVAL_SECONDS: ${NEWSRANK_COLLECTION_INTERVAL_SECONDS:-0}
     depends_on:
       db:
         condition: service_healthy
@@ -17,6 +24,9 @@ services:
       - "127.0.0.1::5432"
     volumes:
       - newsrank-test-postgres:/var/lib/postgresql/data
+    mem_limit: 1g
+    cpus: 2
+    pids_limit: 128
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U newsrank_test -d newsrank_test"]
       interval: 5s

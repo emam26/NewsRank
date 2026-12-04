@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import hashlib
+import logging
 import math
 import os
 import re
@@ -9,7 +11,7 @@ import sqlite3
 import time
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
-from collections import deque
+from collections import OrderedDict, deque
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -35,9 +37,9 @@ from .news_source import (
 )
 from .related import related_coverage
 from .public_sessions import issue_session, verify_session
+from . import collect_headlines, storage
 from .collect_headlines import CATEGORIES as COLLECTION_CATEGORIES, read_cache as read_collected_headlines
-from . import storage
-from .postgres_migrations import migrate_postgresql
+from .postgres_migrations import SCHEMA_VERSION as EXPECTED_SCHEMA_VERSION, migrate_postgresql
 
 ROOT = Path(__file__).resolve().parents[2]
 DB_PATH = Path(os.getenv("NEWSRANK_DB_PATH", ROOT / "data" / "newsrank.db"))
@@ -50,6 +52,11 @@ SESSION_TTL_SECONDS = min(max(int(os.getenv("NEWSRANK_SESSION_TTL_SECONDS", "604
 COOKIE_SAMESITE = os.getenv("NEWSRANK_COOKIE_SAMESITE", "lax").lower()
 COOKIE_SECURE = os.getenv("NEWSRANK_COOKIE_SECURE", "true" if PRODUCTION_MODE else "false").lower() in {"1", "true", "yes"}
 MAX_REQUEST_BYTES = 64 * 1024
+MAX_REQUEST_LOG_BYTES = 10 * 1024 * 1024
+MAX_RATE_LIMIT_KEYS = 4096
+PUBLIC_REQUESTS_PER_MINUTE = 120
+SESSION_CREATIONS_PER_MINUTE = 10
+RATE_LIMIT_WINDOW_SECONDS = 60
 SHADOW_ENABLED = os.getenv("NEWSRANK_SHADOW_ENABLED", "false").lower() in {"1", "true", "yes"}
 LOAD_TEST_PATH = ROOT / "data" / "results" / "load_test.json"
 METRICS_PATH = Path(os.getenv("NEWSRANK_METRICS_PATH", ROOT / "data" / "results" / "requests.jsonl"))
@@ -62,18 +69,93 @@ MAX_CACHED_ARTICLES = 30
 RELATED_COVERAGE_NOTE = "Related IDs compare title similarity among headlines in this response page. They are discovery hints; they do not verify accuracy or independent corroboration."
 latencies = deque(maxlen=2000)
 metrics_lock = Lock()
+rate_limit_lock = Lock()
+rate_limit_windows: OrderedDict[tuple[str, str], tuple[float, int]] = OrderedDict()
 FEED_SNAPSHOT_TTL_SECONDS = 30 * 60
 MAX_FEED_SNAPSHOTS = 100
 feed_snapshots: dict[str, tuple[float, dict]] = {}
 feed_snapshot_lock = Lock()
 public_session_cleanup_lock = Lock()
 last_public_session_cleanup = 0.0
+logger = logging.getLogger("newsrank.api")
+
+
+def collection_interval_seconds() -> int:
+    raw = os.getenv("NEWSRANK_COLLECTION_INTERVAL_SECONDS", "0").strip()
+    try:
+        interval = int(raw)
+    except ValueError as error:
+        raise RuntimeError("NEWSRANK_COLLECTION_INTERVAL_SECONDS must be an integer") from error
+    if not 0 <= interval <= 86_400:
+        raise RuntimeError("NEWSRANK_COLLECTION_INTERVAL_SECONDS must be between 0 and 86400")
+    return interval
+
+
+def _rate_limit_retry_after(key: tuple[str, str], limit: int, window_seconds: int = RATE_LIMIT_WINDOW_SECONDS) -> int | None:
+    now = time.monotonic()
+    window_start = now - (now % window_seconds)
+    with rate_limit_lock:
+        for saved_key, (saved_window, _) in list(rate_limit_windows.items()):
+            if now - saved_window >= window_seconds:
+                rate_limit_windows.pop(saved_key, None)
+        window, count = rate_limit_windows.get(key, (window_start, 0))
+        if window != window_start:
+            window, count = window_start, 0
+        if count >= limit:
+            return max(1, math.ceil(window + window_seconds - now))
+        rate_limit_windows[key] = (window, count + 1)
+        rate_limit_windows.move_to_end(key)
+        while len(rate_limit_windows) > MAX_RATE_LIMIT_KEYS:
+            rate_limit_windows.popitem(last=False)
+    return None
+
+
+def _client_key(request: Request) -> str:
+    return request.client.host if request.client else "unknown"
+
+
+def _append_bounded_request_log(record: dict) -> None:
+    try:
+        METRICS_PATH.parent.mkdir(parents=True, exist_ok=True)
+        line = json.dumps(record, separators=(",", ":")) + "\n"
+        current_size = METRICS_PATH.stat().st_size if METRICS_PATH.exists() else 0
+        if current_size + len(line.encode("utf-8")) > MAX_REQUEST_LOG_BYTES:
+            previous = METRICS_PATH.with_name(f"{METRICS_PATH.name}.1")
+            previous.unlink(missing_ok=True)
+            if METRICS_PATH.exists():
+                os.replace(METRICS_PATH, previous)
+        with METRICS_PATH.open("a", encoding="utf-8") as out:
+            out.write(line)
+    except OSError:
+        pass
+
+
+async def _scheduled_collection_loop(interval: int) -> None:
+    while True:
+        try:
+            await asyncio.to_thread(collect_headlines.collect, DB_PATH, COLLECTION_CATEGORIES)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            logger.warning("Scheduled news collection failed (%s)", type(error).__name__)
+        await asyncio.sleep(interval)
+
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     validate_runtime_config()
     initialize_db()
-    yield
+    interval = collection_interval_seconds()
+    task = asyncio.create_task(_scheduled_collection_loop(interval)) if interval else None
+    try:
+        yield
+    finally:
+        if task:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
 
 
 app = FastAPI(title="NewsRank API", version="0.1.0", lifespan=lifespan)
@@ -84,6 +166,7 @@ app.add_middleware(CORSMiddleware, allow_origins=sorted(cors_origins), allow_cre
 
 
 def validate_runtime_config() -> None:
+    collection_interval_seconds()
     if "*" in configured_origins:
         raise RuntimeError("NEWSRANK_CORS_ORIGINS cannot contain a wildcard")
     if PUBLIC_DEMO_MODE:
@@ -98,6 +181,10 @@ def validate_runtime_config() -> None:
             raise RuntimeError("Production requires explicit NEWSRANK_CORS_ORIGINS without wildcards")
         if any(not origin.startswith("https://") for origin in configured_origins):
             raise RuntimeError("Production CORS origins must use HTTPS")
+        if not PUBLIC_DEMO_MODE:
+            raise RuntimeError("Production requires NEWSRANK_PUBLIC_DEMO=true")
+        if storage.DatabaseConfig.from_env(DB_PATH).backend != "postgresql":
+            raise RuntimeError("Production requires NEWSRANK_DB_BACKEND=postgresql")
 
 
 def current_public_session(request: Request) -> dict | None:
@@ -133,6 +220,11 @@ def authorize_profile(request: Request, requested_profile_id: str) -> None:
 
 @app.middleware("http")
 async def enforce_request_bounds(request: Request, call_next):
+    if PUBLIC_DEMO_MODE and request.url.path.startswith("/api/"):
+        retry_after = _rate_limit_retry_after(("public", _client_key(request)), PUBLIC_REQUESTS_PER_MINUTE)
+        if retry_after is not None:
+            return JSONResponse({"detail": "Too many requests"}, status_code=429,
+                                headers={"Retry-After": str(retry_after)})
     content_length = request.headers.get("content-length")
     if content_length:
         try:
@@ -170,6 +262,17 @@ def connect(*, write=False):
     """Open one bounded transaction against the explicitly configured backend."""
     config = storage.DatabaseConfig.from_env(DB_PATH)
     return storage.open_database(config, write=write)
+
+
+def _lock_profile_for_write(db, profile_id: str):
+    statement = "SELECT id FROM profiles WHERE id=?"
+    if db.backend == "postgresql":
+        statement += " FOR UPDATE"
+    profile = db.execute(statement, (profile_id,)).fetchone()
+    if profile is None:
+        raise HTTPException(status_code=401 if PUBLIC_DEMO_MODE else 404,
+                            detail="A valid reader profile is required" if PUBLIC_DEMO_MODE else "Profile not found")
+    return profile
 
 
 def _remember_live_articles(articles: list[dict]) -> None:
@@ -421,6 +524,27 @@ def _apply_sqlite_migrations(db) -> int:
         db.execute("INSERT OR IGNORE INTO event_id_registry(event_id, event_kind, impression_id, profile_id, article_id, event_type) SELECT event_id, 'feedback', impression_id, profile_id, article_id, event_type FROM feedback_events")
         db.execute("INSERT INTO schema_migrations(version, applied_at) VALUES (3, ?)", (datetime.now(timezone.utc).isoformat(),))
         current = 3
+    if current < 4:
+        orphan = db.execute(
+            "SELECT 1 FROM clicks c WHERE NOT EXISTS (SELECT 1 FROM profiles p WHERE p.id=c.profile_id) "
+            "UNION ALL SELECT 1 FROM impressions i WHERE NOT EXISTS (SELECT 1 FROM profiles p WHERE p.id=i.profile_id) "
+            "UNION ALL SELECT 1 FROM public_sessions s WHERE NOT EXISTS (SELECT 1 FROM profiles p WHERE p.id=s.profile_id) LIMIT 1"
+        ).fetchone()
+        if orphan:
+            raise RuntimeError("Orphaned reader rows exist; review them before the profile-guard migration")
+        db.execute("CREATE TRIGGER IF NOT EXISTS clicks_profile_insert_guard BEFORE INSERT ON clicks WHEN NOT EXISTS (SELECT 1 FROM profiles WHERE id=NEW.profile_id) BEGIN SELECT RAISE(ABORT, 'profile does not exist'); END")
+        db.execute("CREATE TRIGGER IF NOT EXISTS clicks_profile_update_guard BEFORE UPDATE OF profile_id ON clicks WHEN NOT EXISTS (SELECT 1 FROM profiles WHERE id=NEW.profile_id) BEGIN SELECT RAISE(ABORT, 'profile does not exist'); END")
+        db.execute("CREATE TRIGGER IF NOT EXISTS impressions_profile_insert_guard BEFORE INSERT ON impressions WHEN NOT EXISTS (SELECT 1 FROM profiles WHERE id=NEW.profile_id) BEGIN SELECT RAISE(ABORT, 'profile does not exist'); END")
+        db.execute("CREATE TRIGGER IF NOT EXISTS impressions_profile_update_guard BEFORE UPDATE OF profile_id ON impressions WHEN NOT EXISTS (SELECT 1 FROM profiles WHERE id=NEW.profile_id) BEGIN SELECT RAISE(ABORT, 'profile does not exist'); END")
+        db.execute("CREATE TRIGGER IF NOT EXISTS sessions_profile_insert_guard BEFORE INSERT ON public_sessions WHEN NOT EXISTS (SELECT 1 FROM profiles WHERE id=NEW.profile_id) BEGIN SELECT RAISE(ABORT, 'profile does not exist'); END")
+        db.execute("CREATE TRIGGER IF NOT EXISTS sessions_profile_update_guard BEFORE UPDATE OF profile_id ON public_sessions WHEN NOT EXISTS (SELECT 1 FROM profiles WHERE id=NEW.profile_id) BEGIN SELECT RAISE(ABORT, 'profile does not exist'); END")
+        db.execute("CREATE TRIGGER IF NOT EXISTS profiles_cleanup AFTER DELETE ON profiles BEGIN DELETE FROM clicks WHERE profile_id=OLD.id; DELETE FROM impressions WHERE profile_id=OLD.id; DELETE FROM public_sessions WHERE profile_id=OLD.id; END")
+        db.execute("INSERT INTO schema_migrations(version, applied_at) VALUES (4, ?)", (datetime.now(timezone.utc).isoformat(),))
+        current = 4
+    if current < 5:
+        db.execute("CREATE TABLE IF NOT EXISTS collection_leases (name TEXT PRIMARY KEY, owner TEXT NOT NULL, expires_at TEXT NOT NULL)")
+        db.execute("INSERT INTO schema_migrations(version, applied_at) VALUES (5, ?)", (datetime.now(timezone.utc).isoformat(),))
+        current = 5
     return current
 
 
@@ -509,13 +633,8 @@ async def record_request(request: Request, call_next):
         elapsed = (time.perf_counter() - started) * 1000
         with metrics_lock:
             latencies.append(elapsed)
-        try:
-            METRICS_PATH.parent.mkdir(parents=True, exist_ok=True)
-            with METRICS_PATH.open("a", encoding="utf-8") as out:
-                out.write(json.dumps({"time": datetime.now(timezone.utc).isoformat(), "path": request.url.path,
-                                      "status_code": status_code, "latency_ms": round(elapsed, 3)}) + "\n")
-        except OSError:
-            pass
+            _append_bounded_request_log({"time": datetime.now(timezone.utc).isoformat(), "path": request.url.path,
+                                         "status_code": status_code, "latency_ms": round(elapsed, 3)})
 
 
 class ClickRequest(BaseModel):
@@ -584,11 +703,17 @@ def readiness():
         validate_runtime_config()
         with connect() as db:
             db.execute("SELECT 1").fetchone()
-            schema_version = db.execute("SELECT COALESCE(MAX(version), 0) FROM schema_migrations").fetchone()[0]
+            versions = [row[0] for row in db.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall()]
+            expected_versions = list(range(1, EXPECTED_SCHEMA_VERSION + 1))
+            if versions != expected_versions:
+                schema_version = versions[-1] if versions else 0
+                raise RuntimeError(f"Database schema history {versions} does not match expected version {EXPECTED_SCHEMA_VERSION}")
+            schema_version = versions[-1]
     except Exception as error:
         raise HTTPException(status_code=503, detail="API storage or runtime configuration is not ready") from error
     backend = storage.DatabaseConfig.from_env(DB_PATH).backend
-    return {"status": "ready", "database": backend, "schema_version": schema_version, "public_demo": PUBLIC_DEMO_MODE}
+    return {"status": "ready", "database": backend, "schema_version": schema_version,
+            "expected_schema_version": EXPECTED_SCHEMA_VERSION, "public_demo": PUBLIC_DEMO_MODE}
 
 
 @app.post("/api/session")
@@ -604,6 +729,11 @@ def create_public_session(request: Request, response: Response):
         return {"mode": "public_demo", "profile": {"id": current["profile_id"], "name": "Private demo reader",
                 "description": "This browser session has an isolated local demo history"},
                 "expires_at": current["expires_at"]}
+
+    retry_after = _rate_limit_retry_after(("session", _client_key(request)), SESSION_CREATIONS_PER_MINUTE)
+    if retry_after is not None:
+        raise HTTPException(status_code=429, detail="Too many session creation requests",
+                            headers={"Retry-After": str(retry_after)})
 
     token = issue_session(SESSION_SECRET, ttl_seconds=SESSION_TTL_SECONDS)
     session = verify_session(token, SESSION_SECRET)
@@ -900,7 +1030,10 @@ def feed(
     metadata = snapshot["metadata"]
     impression_id = str(uuid4())
     created_at = datetime.now(timezone.utc).isoformat()
+    if request is not None:
+        authorize_profile(request, profile_id)
     with connect(write=True) as db:
+        _lock_profile_for_write(db, profile_id)
         db.execute("INSERT INTO impressions(id, profile_id, created_at, source_mode, ranking_mode, surface) VALUES (?, ?, ?, ?, ?, ?)",
                    (impression_id, profile_id, created_at, metadata["source_mode"], metadata["ranking_mode"], metadata["surface"]))
         db.executemany(
@@ -970,6 +1103,7 @@ def search(payload: SearchRequest, request: Request = None):
     impression_id = str(uuid4())
     created_at = datetime.now(timezone.utc).isoformat()
     with connect(write=True) as db:
+        _lock_profile_for_write(db, payload.profile_id)
         db.execute(
             "INSERT INTO impressions(id, profile_id, created_at, source_mode, ranking_mode, surface) VALUES (?, ?, ?, ?, ?, ?)",
             (impression_id, payload.profile_id, created_at, source_mode, f"{(provider or 'search').lower().replace('.', '').replace(' ', '_')}_search", "search"),
@@ -1004,9 +1138,10 @@ def record_event(payload: EventRequest, request: Request = None):
     event_id, impression_id = str(payload.event_id), str(payload.impression_id)
     feedback_types = {"save", "unsave", "hide", "unhide"}
     with connect(write=True) as db:
+        lock_suffix = " FOR UPDATE OF i" if db.backend == "postgresql" else ""
         if payload.event_type in feedback_types:
             item = db.execute(
-                "SELECT 1 FROM impression_items ii JOIN impressions i ON i.id=ii.impression_id WHERE ii.impression_id=? AND ii.article_id=? AND i.profile_id=?",
+                "SELECT 1 FROM impression_items ii JOIN impressions i ON i.id=ii.impression_id WHERE ii.impression_id=? AND ii.article_id=? AND i.profile_id=?" + lock_suffix,
                 (impression_id, payload.article_id, payload.profile_id),
             ).fetchone()
             if not item:
@@ -1023,7 +1158,7 @@ def record_event(payload: EventRequest, request: Request = None):
                 raise HTTPException(status_code=409, detail="Event ID was already used for a different interaction")
             return {"ok": True, "duplicate": False, "event_id": event_id, "event_type": payload.event_type}
         item = db.execute(
-            "SELECT ii.article_data, ii.publisher_link_available FROM impression_items ii JOIN impressions i ON i.id=ii.impression_id WHERE ii.impression_id=? AND ii.article_id=? AND i.profile_id=?",
+            "SELECT ii.article_data, ii.publisher_link_available FROM impression_items ii JOIN impressions i ON i.id=ii.impression_id WHERE ii.impression_id=? AND ii.article_id=? AND i.profile_id=?" + lock_suffix,
             (impression_id, payload.article_id, payload.profile_id),
         ).fetchone()
         if not item:
@@ -1073,7 +1208,7 @@ def record_exposure(payload: ExposureRequest, request: Request = None):
     impression_id = str(payload.impression_id)
     with connect(write=True) as db:
         item = db.execute(
-            "SELECT 1 FROM impression_items ii JOIN impressions i ON i.id=ii.impression_id WHERE ii.impression_id=? AND ii.article_id=? AND i.profile_id=?",
+            "SELECT 1 FROM impression_items ii JOIN impressions i ON i.id=ii.impression_id WHERE ii.impression_id=? AND ii.article_id=? AND i.profile_id=?" + (" FOR UPDATE OF i" if db.backend == "postgresql" else ""),
             (impression_id, payload.article_id, payload.profile_id),
         ).fetchone()
         if not item:
@@ -1148,8 +1283,7 @@ def clear_interaction_history(profile_id: str = Query(...), request: Request = N
     elif PUBLIC_DEMO_MODE:
         raise HTTPException(status_code=401, detail="A valid reader session is required")
     with connect(write=True) as db:
-        if db.execute("SELECT 1 FROM profiles WHERE id=?", (profile_id,)).fetchone() is None:
-            raise HTTPException(status_code=404, detail="Profile not found")
+        _lock_profile_for_write(db, profile_id)
         deleted_events = db.execute("DELETE FROM events WHERE profile_id=?", (profile_id,)).rowcount
         deleted_feedback = db.execute("DELETE FROM feedback_events WHERE profile_id=?", (profile_id,)).rowcount
         deleted_legacy = db.execute("DELETE FROM clicks WHERE profile_id=?", (profile_id,)).rowcount
@@ -1173,9 +1307,7 @@ def click(article_id: str, payload: ClickRequest, request: Request = None):
         raise HTTPException(status_code=404, detail="Article not found")
     history_item = {key: article[key] for key in ("id", "title", "category") if key in article}
     with connect(write=True) as db:
-        profile = db.execute("SELECT id FROM profiles WHERE id=?", (payload.profile_id,)).fetchone()
-        if profile is None:
-            raise HTTPException(status_code=404, detail="Profile not found")
+        _lock_profile_for_write(db, payload.profile_id)
         db.execute(
             "INSERT INTO clicks(profile_id, article_id, clicked_at, article_data, event_type) VALUES (?, ?, ?, ?, 'legacy_preview')",
             (payload.profile_id, article_id, datetime.now(timezone.utc).isoformat(), json.dumps(history_item)),
@@ -1209,7 +1341,9 @@ def source_health():
 
 @app.get("/api/collection-status")
 def collection_status():
-    return {"categories": _scheduled_collection_status(), "retention_days": 7, "fresh_for_hours": 24}
+    interval = collection_interval_seconds()
+    return {"categories": _scheduled_collection_status(), "retention_days": 7, "fresh_for_hours": 24,
+            "schedule": {"enabled": interval > 0, "interval_seconds": interval or None}}
 
 
 @app.get("/api/engagement")

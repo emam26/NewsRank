@@ -1,9 +1,11 @@
 import { expect, test, type Page } from '@playwright/test'
 
+const apiBase = process.env.VITE_API_URL || 'http://127.0.0.1:8001'
+
 // Only ordinary reader endpoints are stubbed. The research endpoint is served by
 // the local backend and reads the selected, completed experiment reports.
 async function openEvaluations(page: Page, report: unknown) {
-  await page.route('http://127.0.0.1:8001/api/**', async route => {
+  await page.route(`${apiBase}/api/**`, async route => {
     const path = new URL(route.request().url()).pathname
     if (path === '/api/research-evidence') return route.fulfill({ json: report })
     const bodies: Record<string, unknown> = {
@@ -25,7 +27,7 @@ async function openEvaluations(page: Page, report: unknown) {
 }
 
 test('shows actual reports and sorts their measured metrics', async ({ page, request }) => {
-  const response = await request.get('http://127.0.0.1:8001/api/research-evidence')
+  const response = await request.get(`${apiBase}/api/research-evidence`)
   expect(response.ok()).toBeTruthy()
   const evidence = await response.json()
   expect(evidence.ablation.status).toBe('ready')
@@ -58,7 +60,7 @@ test('shows invalid and missing reports on a mobile viewport', async ({ page }) 
 })
 
 test('displays actual report tables on a phone', async ({ page, request }) => {
-  const evidence = await (await request.get('http://127.0.0.1:8001/api/research-evidence')).json()
+  const evidence = await (await request.get(`${apiBase}/api/research-evidence`)).json()
   expect(evidence.ablation.status).toBe('ready')
   await page.setViewportSize({ width: 390, height: 844 })
   await openEvaluations(page, evidence)

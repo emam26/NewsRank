@@ -278,6 +278,24 @@ def test_concurrent_event_idempotency_on_sqlite(tmp_path, monkeypatch):
     assert sum(result["duplicate"] for result in exposures) == 7
 
 
+def test_profile_deletion_cascades_reader_rows_on_sqlite(tmp_path, monkeypatch):
+    monkeypatch.setattr(api, "DB_PATH", tmp_path / "profile-delete.sqlite")
+    monkeypatch.setattr(api, "fetch_headlines", lambda *_args, **_kwargs: ([], "demo"))
+    api.initialize_db()
+    feed = api.feed(profile_id="new", category="all", limit=1)
+    article_id = feed["articles"][0]["id"]
+    api.record_event(api.EventRequest(event_id=uuid4(), impression_id=feed["impression_id"], profile_id="new",
+                                      article_id=article_id, event_type="preview_open"))
+    api.click("world-01", api.ClickRequest(profile_id="new"))
+    with api.connect(write=True) as db:
+        db.execute("INSERT INTO public_sessions VALUES (?, ?, ?, ?)",
+                   ("synthetic-session", "new", "2026-12-05T00:00:00+00:00", "2026-12-04T00:00:00+00:00"))
+        db.execute("DELETE FROM profiles WHERE id='new'")
+    with api.connect() as db:
+        for table in ("clicks", "impressions", "events", "feedback_events", "exposures", "public_sessions", "event_id_registry"):
+            assert db.execute(f"SELECT COUNT(*) FROM {table} WHERE profile_id='new'").fetchone()[0] == 0
+
+
 def test_health_checks_the_artifact_loader_instead_of_file_presence(tmp_path, monkeypatch):
     from newsrank import recommender
 
@@ -574,6 +592,8 @@ def test_feed_impressions_get_explicit_surface_and_legacy_rows_migrate_safely(tm
     monkeypatch.setattr(api, "DB_PATH", db_path)
     monkeypatch.setattr(api, "fetch_headlines", lambda *_args, **_kwargs: ([], "demo"))
     with sqlite3.connect(db_path) as db:
+        db.execute("CREATE TABLE profiles(id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL)")
+        db.execute("INSERT INTO profiles VALUES ('new', 'New reader', 'Legacy profile')")
         db.execute("CREATE TABLE impressions(id TEXT PRIMARY KEY, profile_id TEXT NOT NULL, created_at TEXT NOT NULL, source_mode TEXT NOT NULL, ranking_mode TEXT NOT NULL)")
         db.execute("INSERT INTO impressions VALUES ('legacy-id', 'new', '2026-12-01T00:00:00+00:00', 'demo', 'sample_popularity')")
 

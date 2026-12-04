@@ -1,6 +1,10 @@
 import json
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from threading import Event
+
+import pytest
 
 from newsrank.collect_headlines import collect, read_cache
 
@@ -44,6 +48,37 @@ def test_shared_collection_cache_is_deduplicated_and_freshness_labeled(tmp_path)
     assert read_cache(path, "world", now=now + timedelta(days=8))["status"] == "empty"
 
 
+def test_overlapping_collection_is_rejected_and_database_lease_is_respected(tmp_path):
+    from newsrank import collect_headlines
+
+    path = tmp_path / "overlap.sqlite"
+    entered = Event()
+    release = Event()
+    now = datetime(2026, 12, 4, tzinfo=timezone.utc)
+
+    def slow_fetch(_category):
+        entered.set()
+        assert release.wait(5)
+        return []
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first = pool.submit(collect_headlines.collect, path, ("general",), fetch=slow_fetch, now=now)
+        assert entered.wait(5)
+        assert collect_headlines.collect(path, ("world",), fetch=lambda _: pytest.fail("overlapping fetch ran"), now=now) == {
+            "world": "already_running"
+        }
+        release.set()
+        assert first.result(timeout=5) == {"general": "ok"}
+
+    lease_now = datetime.now(timezone.utc)
+    with sqlite3.connect(path) as db:
+        db.execute("INSERT INTO collection_leases VALUES ('headlines', 'another-process', ?)",
+                   ((lease_now + timedelta(minutes=5)).isoformat(),))
+    assert collect_headlines.collect(path, ("general",), fetch=lambda _: pytest.fail("leased fetch ran"), now=now) == {
+        "general": "already_running"
+    }
+
+
 def test_api_uses_scheduled_cache_only_for_global_failure_and_labels_staleness(tmp_path, monkeypatch):
     from newsrank import api
 
@@ -62,3 +97,26 @@ def test_api_uses_scheduled_cache_only_for_global_failure_and_labels_staleness(t
     assert "stale scheduled GDELT" in fallback["source_message"]
     assert country["source_mode"] == "unavailable"
     assert country["articles"] == []
+
+
+def test_api_lifespan_runs_collection_only_when_interval_is_configured(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from newsrank import api
+
+    monkeypatch.setattr(api, "DB_PATH", tmp_path / "scheduled.sqlite")
+    monkeypatch.setenv("NEWSRANK_COLLECTION_INTERVAL_SECONDS", "60")
+    started = Event()
+    calls = []
+
+    def collect_without_provider(db_path, categories):
+        calls.append((db_path, tuple(categories)))
+        started.set()
+        return {}
+
+    monkeypatch.setattr(api.collect_headlines, "collect", collect_without_provider)
+    with TestClient(api.app) as client:
+        assert client.get("/api/ready").status_code == 200
+        assert started.wait(3)
+        status = client.get("/api/collection-status").json()
+        assert status["schedule"] == {"enabled": True, "interval_seconds": 60}
+    assert len(calls) == 1

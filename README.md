@@ -223,11 +223,11 @@ For a reproducible synthetic runtime check of the heuristic, shared feature comp
 
 The check makes no provider requests, does not read MIND files, and writes a new report under ignored data/results/runtime_benchmark/<run-id>/. It measures the sample catalog, not production traffic. See docs/DEPLOYMENT_READINESS.md for configuration and deployment limits.
 
-The bounded GDELT collector can be run manually and reused by a future scheduler. It shares the API's SQLite cache; no scheduler is connected:
+The bounded GDELT collector supports the API's configured SQLite or PostgreSQL database. It can be run manually:
 
     python -m newsrank.collect_headlines --category general --category world
 
-It stores allowlisted headline metadata, keeps at most ten results per category, applies a seven-day retention window, and labels entries fresh, stale, or empty. The API uses the cache only as a labeled global-feed fallback when live sources return no headlines. Country-focused feeds never use the unfiltered cache. GET /api/collection-status reports cache freshness and the last successful collection.
+It stores allowlisted headline metadata, keeps at most ten results per category, applies a seven-day retention window, and labels entries fresh, stale, or empty. Set `NEWSRANK_COLLECTION_INTERVAL_SECONDS` to a positive integer to enable the API lifespan scheduler; the default `0` leaves it disabled. Collection runs immediately at startup, then waits that interval after each bounded run. A process lock and database lease prevent overlap, and provider calls do not hold database transactions open. The API uses the cache only as a labeled global-feed fallback when live sources return no headlines. Country-focused feeds never use the unfiltered cache. GET /api/collection-status reports cache freshness and the scheduler state. See [deployment readiness](docs/DEPLOYMENT_READINESS.md) for production requirements and verified limits.
 
 ## Candidate retrieval comparison (M3)
 

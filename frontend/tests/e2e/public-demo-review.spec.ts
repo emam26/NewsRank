@@ -1,5 +1,6 @@
 import { expect, test } from '@playwright/test'
 
+const apiBase = process.env.VITE_API_URL || 'http://127.0.0.1:8001'
 const profile = { id: 'guest-test-session', name: 'Private demo reader', description: 'Isolated reader', history_count: 0 }
 const articles = Array.from({ length: 25 }, (_, index) => ({
   id: `live-${index}`, title: `Live headline ${index + 1}`, category: 'World', source_name: `Publisher ${index + 1}`,
@@ -10,7 +11,7 @@ test.skip(process.env.VITE_PUBLIC_DEMO_MODE !== 'true', 'Run with VITE_PUBLIC_DE
 
 test('public demo boots an isolated profile and saves blinded human labels locally', async ({ page }) => {
   let eventPosts = 0
-  await page.route('http://127.0.0.1:8001/api/**', async (route) => {
+  await page.route(`${apiBase}/api/**`, async (route) => {
     const url = new URL(route.request().url())
     let body: unknown = {}
     switch (url.pathname) {
@@ -20,7 +21,7 @@ test('public demo boots an isolated profile and saves blinded human labels local
         ranking_mode: 'content_heuristic', articles, has_more: false, next_cursor: null }; break
       case '/api/history': body = { entries: [] }; break
       case '/api/health': body = { status: 'ok', model_loaded: false, live_ranker_enabled: false }; break
-      case '/api/ready': body = { status: 'ready', database: 'sqlite', schema_version: 2, public_demo: true }; break
+      case '/api/ready': body = { status: 'ready', database: 'postgresql', schema_version: 5, expected_schema_version: 5, public_demo: true }; break
       case '/api/results': body = { available: false, status: 'not_run' }; break
       case '/api/metrics': body = { requests: 0, p50_ms: null, p95_ms: null }; break
       case '/api/load-test': body = { available: false, status: 'not_run' }; break

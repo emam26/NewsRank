@@ -7,6 +7,8 @@ import os
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from threading import Lock
+from uuid import uuid4
 
 from . import news_source, storage
 from .postgres_migrations import migrate_postgresql
@@ -16,13 +18,25 @@ FIELDS = ("id", "title", "category", "source_name", "url", "image_url", "publish
 ROOT = Path(__file__).resolve().parents[2]
 CACHE_RETENTION = timedelta(days=7)
 FRESH_FOR = timedelta(hours=24)
+COLLECTION_LEASE = "headlines"
+COLLECTION_LEASE_FOR = timedelta(minutes=5)
+_COLLECT_LOCK = Lock()
 
 
 def collect(db_path: Path, categories=("general",), *, fetch=None, now=None):
-    """Upsert metadata by source URL; retain last success separately from errors."""
+    """Run one bounded collection; overlapping invocations return already_running."""
     categories = tuple(dict.fromkeys(categories))
     if not categories or len(categories) > len(CATEGORIES) or any(c not in CATEGORIES for c in categories):
         raise ValueError("Choose one or more supported categories")
+    if not _COLLECT_LOCK.acquire(blocking=False):
+        return {category: "already_running" for category in categories}
+    try:
+        return _collect_locked(db_path, categories, fetch=fetch, now=now)
+    finally:
+        _COLLECT_LOCK.release()
+
+
+def _collect_locked(db_path: Path, categories, *, fetch=None, now=None):
     now = now or datetime.now(timezone.utc)
     if now.tzinfo is None:
         raise ValueError("now must be timezone-aware")
@@ -34,37 +48,53 @@ def collect(db_path: Path, categories=("general",), *, fetch=None, now=None):
             migrate_postgresql(db)
         db.execute("CREATE TABLE IF NOT EXISTS collected_headlines (url TEXT PRIMARY KEY, metadata TEXT NOT NULL, last_seen TEXT NOT NULL)")
         db.execute("CREATE TABLE IF NOT EXISTS collection_status (category TEXT PRIMARY KEY, last_attempt TEXT NOT NULL, last_success TEXT, status TEXT NOT NULL)")
-    result = {}
-    for category in categories:
-        # Provider requests are made before opening a database transaction.
-        try:
-            articles = fetch(category)
-            if not isinstance(articles, list):
-                raise ValueError("Invalid provider response")
-        except (OSError, ValueError, TimeoutError, news_source.NewsSourceError):
-            with storage.open_database(config, write=True) as db:
-                db.execute("INSERT INTO collection_status VALUES (?, ?, NULL, 'unavailable') ON CONFLICT(category) DO UPDATE SET last_attempt=excluded.last_attempt, status='unavailable'", (category, now.isoformat()))
-            result[category] = "unavailable"
-            continue
-        with storage.open_database(config, write=True) as db:
-            # Adapter enforces HTTPS and bounds; do not store descriptions or bodies.
-            for article in articles[:10]:
-                if not isinstance(article, dict) or not str(article.get("url", "")).startswith("https://"):
-                    continue
-                metadata = {key: article.get(key) for key in FIELDS}
-                previous = db.execute("SELECT metadata FROM collected_headlines WHERE url=?", (article["url"],)).fetchone()
-                try:
-                    collection_categories = set(json.loads(previous[0]).get("collection_categories", [])) if previous else set()
-                except (TypeError, ValueError, json.JSONDecodeError):
-                    collection_categories = set()
-                collection_categories.add(category)
-                metadata["collection_categories"] = sorted(collection_categories & set(CATEGORIES))
-                db.execute("INSERT INTO collected_headlines VALUES (?, ?, ?) ON CONFLICT(url) DO UPDATE SET metadata=excluded.metadata, last_seen=excluded.last_seen", (article["url"], json.dumps(metadata), now.isoformat()))
-            db.execute("INSERT INTO collection_status VALUES (?, ?, ?, 'ok') ON CONFLICT(category) DO UPDATE SET last_attempt=excluded.last_attempt, last_success=excluded.last_success, status='ok'", (category, now.isoformat(), now.isoformat()))
-        result[category] = "ok"
+        db.execute("CREATE TABLE IF NOT EXISTS collection_leases (name TEXT PRIMARY KEY, owner TEXT NOT NULL, expires_at TEXT NOT NULL)")
+    owner = uuid4().hex
+    lease_time = datetime.now(timezone.utc)
     with storage.open_database(config, write=True) as db:
-        db.execute("DELETE FROM collected_headlines WHERE last_seen < ?", ((now - CACHE_RETENTION).isoformat(),))
-    return result
+        acquired = db.execute(
+            "INSERT INTO collection_leases(name, owner, expires_at) VALUES (?, ?, ?) "
+            "ON CONFLICT(name) DO UPDATE SET owner=excluded.owner, expires_at=excluded.expires_at "
+            "WHERE collection_leases.expires_at<=?",
+            (COLLECTION_LEASE, owner, (lease_time + COLLECTION_LEASE_FOR).isoformat(), lease_time.isoformat()),
+        ).rowcount == 1
+    if not acquired:
+        return {category: "already_running" for category in categories}
+    try:
+        result = {}
+        for category in categories:
+            # Provider requests are made with no database transaction or connection open.
+            try:
+                articles = fetch(category)
+                if not isinstance(articles, list):
+                    raise ValueError("Invalid provider response")
+            except (OSError, ValueError, TimeoutError, news_source.NewsSourceError):
+                with storage.open_database(config, write=True) as db:
+                    db.execute("INSERT INTO collection_status VALUES (?, ?, NULL, 'unavailable') ON CONFLICT(category) DO UPDATE SET last_attempt=excluded.last_attempt, status='unavailable'", (category, now.isoformat()))
+                result[category] = "unavailable"
+                continue
+            with storage.open_database(config, write=True) as db:
+                # Store headline metadata only; preserve category membership across provider pages.
+                for article in articles[:10]:
+                    if not isinstance(article, dict) or not str(article.get("url", "")).startswith("https://"):
+                        continue
+                    metadata = {key: article.get(key) for key in FIELDS}
+                    previous = db.execute("SELECT metadata FROM collected_headlines WHERE url=?", (article["url"],)).fetchone()
+                    try:
+                        collection_categories = set(json.loads(previous[0]).get("collection_categories", [])) if previous else set()
+                    except (TypeError, ValueError, json.JSONDecodeError):
+                        collection_categories = set()
+                    collection_categories.add(category)
+                    metadata["collection_categories"] = sorted(collection_categories & set(CATEGORIES))
+                    db.execute("INSERT INTO collected_headlines VALUES (?, ?, ?) ON CONFLICT(url) DO UPDATE SET metadata=excluded.metadata, last_seen=excluded.last_seen", (article["url"], json.dumps(metadata), now.isoformat()))
+                db.execute("INSERT INTO collection_status VALUES (?, ?, ?, 'ok') ON CONFLICT(category) DO UPDATE SET last_attempt=excluded.last_attempt, last_success=excluded.last_success, status='ok'", (category, now.isoformat(), now.isoformat()))
+            result[category] = "ok"
+        with storage.open_database(config, write=True) as db:
+            db.execute("DELETE FROM collected_headlines WHERE last_seen < ?", ((now - CACHE_RETENTION).isoformat(),))
+        return result
+    finally:
+        with storage.open_database(config, write=True) as db:
+            db.execute("DELETE FROM collection_leases WHERE name=? AND owner=?", (COLLECTION_LEASE, owner))
 
 
 def read_cache(db_path: Path, category: str, *, now=None):
