@@ -203,6 +203,18 @@ It reports client-side p50/p95 latency, request rate, and error rate to the term
 
 Observed local run: **200 requests**, concurrency **10**, client-side p50 **15.85 ms**, p95 **34.06 ms**, **540.05 requests/s**, error rate **0%**. This is one run against the local Windows development server.
 
+## Candidate retrieval comparison (M3)
+
+After accepting the research terms, run from a clean committed checkout in the existing experiment environment:
+
+```bash
+python -m newsrank.retrieval_comparison --i-accepted-microsoft-research-terms --device cuda
+```
+
+CPU is also supported. This reads only the MIND-small training archive, reuses chronological replay and the distinct-timestamp 80/20 development split, and evaluates up to 1,000 evenly spaced validation impressions. It compares the unchanged 75-popularity/25-lexical reference with five budget-matched methods: popularity, lexical, MiniLM semantic, 75/25 popularity/lexical, and 50/25/25 popularity/lexical/semantic. Each matched method returns up to 100 unique previously observed articles, filling the budget when available; missing usable history falls back to popularity.
+
+Reports under ignored `data/results/retrieval_comparison/<run-id>/` distinguish eligible-item micro and macro recall from recall over all logged clicked items, show the availability ceiling and actual candidate counts, and include history cohorts and paired user-clustered intervals for macro recall. Timings describe shared offline retrieval and embedding preparation, not online latency. The development partition is already inspected; the official dev archive is not read, no learned model is retrained, and no retrieval policy is enabled for live headlines.
+
 ## API
 
 - `GET /api/health`
