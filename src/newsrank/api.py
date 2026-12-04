@@ -902,6 +902,12 @@ def results():
         return {"available": False, "status": "error", "message": "The local evaluation file could not be read."}
 
 
+@app.get("/api/research-evidence")
+def get_research_evidence():
+    from .research_evidence import research_evidence
+    return research_evidence()
+
+
 @app.get("/api/source-health")
 def source_health():
     return get_source_status()

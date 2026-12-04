@@ -6,6 +6,7 @@ import {
   RefreshCw, Search, ShieldCheck, SlidersHorizontal, Sparkles, X,
 } from 'lucide-react'
 import { combineReaderData, parseReaderDataExport, serializeReaderData, type LocalReaderData } from './localReaderData'
+import ResearchEvidence from './ResearchEvidence'
 import {
   createSearchReview, exportSearchReviews, loadSearchReviews, MAX_MANUAL_REVIEWS,
   searchReviewSummary, updateSearchReviewPair, updateSearchReviewStory,
@@ -972,7 +973,7 @@ function EvaluationScreen({ results, status, manualReviews, setManualReviews, on
   const eligible = retrieval?.eligible_clicked_items
   const clicked = retrieval?.clicked_items
   const slices = results?.simulations
-  return <><ManualEvaluationWorkspace reviews={manualReviews} setReviews={setManualReviews} onExport={onExportManualReviews} onClear={onClearManualReviews} />
+  return <><ManualEvaluationWorkspace reviews={manualReviews} setReviews={setManualReviews} onExport={onExportManualReviews} onClear={onClearManualReviews} /><ResearchEvidence api={API} />
     <EvidenceBanner>{status === 'error' ? 'The evaluation endpoint could not be reached, so the local report state is unknown.' : available ? 'Values below are read from the local evaluation report.' : 'No measured MIND evaluation file is attached. Blank cells mean unmeasured or unavailable, not zero performance.'} Offline replay does not establish causal online lift.</EvidenceBanner>
     <section className="studio-stat-grid"><StatCard label="Dataset" value={results?.dataset || 'MIND-small'} detail="Research scope · user accepts the dataset license" icon={Database} /><StatCard label="nDCG@10" value={available ? formatMetric(metric('lightgbm_lambdarank', 'ndcg_at_10')) : '—'} detail={available ? 'Measured LightGBM LambdaRank' : 'No measured report attached'} icon={BarChart3} /><StatCard label="MRR" value={available ? formatMetric(metric('lightgbm_lambdarank', 'mrr')) : '—'} detail={available ? `${results?.holdout_impressions?.toLocaleString() || '—'} holdout impressions` : 'No measured report attached'} icon={Activity} /><StatCard label="Recall@100" value={available ? formatMetric(retrieval?.clicked_item_recall_at_100) : '—'} detail={available ? `${retrieval?.sampled_impressions ?? 0} sampled impressions · eligible clicks ${eligible ?? 0}/${clicked ?? 0} (${formatPercent(retrieval?.eligible_fraction)} eligible)` : 'No measured report attached'} icon={Eye} /></section>
     {status === 'loading' && <StateCard title="Checking for measured results" message="Reading the local evaluation report." loading />}{status === 'error' && <StateCard title="Evaluation unavailable" message="The results endpoint could not be reached." error />}
