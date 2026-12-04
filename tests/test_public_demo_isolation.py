@@ -131,4 +131,3 @@ def test_public_production_requires_secure_cookie(monkeypatch):
     monkeypatch.setattr(api, "COOKIE_SECURE", False)
     with pytest.raises(RuntimeError, match="must be Secure"):
         api.validate_runtime_config()
-
