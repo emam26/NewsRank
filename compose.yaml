@@ -1,0 +1,16 @@
+services:
+  api:
+    build: .
+    ports:
+      - "127.0.0.1:8001:8001"
+    environment:
+      NEWSRANK_DB_PATH: /app/data/newsrank.db
+    volumes:
+      - newsrank-demo-data:/app/data
+    mem_limit: 1g
+    cpus: 2
+    pids_limit: 128
+    restart: unless-stopped
+
+volumes:
+  newsrank-demo-data:
