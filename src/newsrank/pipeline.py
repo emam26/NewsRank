@@ -103,7 +103,7 @@ def _retrieve(seen: set[str], history: list[str], popularity: Counter, matrix, r
 
 
 def build_groups(train: pd.DataFrame, validation: pd.DataFrame, all_news: pd.DataFrame,
-                 experiment_features: ExperimentFeatures | None = None):
+                 experiment_features: ExperimentFeatures | None = None, *, retrieval_observer=None):
     # Hashing has no corpus fit; online IDF below only uses strictly earlier articles.
     text_vectorizer = HashingVectorizer(stop_words="english", ngram_range=(1, 2), n_features=2**18,
                                         alternate_sign=False, binary=True, norm=None)
@@ -167,6 +167,11 @@ def build_groups(train: pd.DataFrame, validation: pd.DataFrame, all_news: pd.Dat
             if valid_position in retrieval_sample:
                 retrieved = _retrieve(seen, group["history"], recent, matrix, row_by_id, text_vectorizer,
                                       articles, document_frequency, document_count)
+                # Optional research observer shares the original sampled replay state.
+                # It must not mutate any replay inputs.
+                if retrieval_observer is not None:
+                    retrieval_observer(group, seen, recent, matrix, row_by_id, text_vectorizer,
+                                       articles, document_frequency, document_count, retrieved)
                 clicked = _clicks(group)
                 eligible = clicked & seen
                 retrieval_clicks += len(clicked)
