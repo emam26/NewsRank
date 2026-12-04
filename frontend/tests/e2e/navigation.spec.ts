@@ -407,3 +407,73 @@ test('Reader backup exports only browser-local profile data', async ({ page }) =
   expect(exported).toMatchObject({ format: 'newsrank-reader-data', version: 1, data: { saved: [{ id: 'saved-1' }], hidden: ['hidden-1'] } })
   expect(exported.data).not.toHaveProperty('history')
 })
+
+// These are synthetic API responses for UI behavior, not measured research results.
+const evidenceRun = (models: Record<string, unknown>) => ({
+  status: 'ready', run_id: '20200101T000000Z_aaaaaaaa', commit: 'a'.repeat(40),
+  working_tree_clean: true, scope: 'Synthetic browser fixture', models,
+})
+
+async function openResearchEvidence(page: Page, response: Record<string, unknown>) {
+  await stubApi(page)
+  await page.route('http://127.0.0.1:8001/api/research-evidence', route => route.fulfill({
+    status: 200, contentType: 'application/json',
+    headers: { 'access-control-allow-origin': '*' }, body: JSON.stringify(response),
+  }))
+  await page.goto('/')
+  await page.getByRole('banner').getByRole('button', { name: 'Model Studio' }).click()
+  await page.getByRole('navigation', { name: 'Model Studio navigation' }).getByRole('button', { name: 'Evaluations' }).click()
+  await expect(page.getByRole('region', { name: 'Research experiment evidence' })).toBeVisible()
+}
+
+test('research tables sort independently and keep missing metrics last', async ({ page }) => {
+  const metric = (auc: number | null, ndcg: number | null) => ({ auc, mrr: ndcg, ndcg_at_5: ndcg, ndcg_at_10: ndcg })
+  const retrievalMetric = (recall: number) => ({
+    micro_recall_at_100_eligible: recall, macro_recall_at_100_eligible: recall,
+    recall_at_100_all_clicked: recall, eligible_clicked_items: 10, clicked_items: 10, mean_candidates_returned: 100,
+  })
+  await openResearchEvidence(page, {
+    original: evidenceRun({ low: metric(0.9, 0.2), high: metric(0.4, 0.8), unknown: metric(null, null) }),
+    expanded: { status: 'missing' },
+    ablation: { status: 'invalid' },
+    retrieval: { ...evidenceRun({ alpha: retrievalMetric(0.1), beta: retrievalMetric(0.7) }), candidate_budget: 100 },
+  })
+  const original = page.getByRole('region', { name: 'Original benchmark · dev holdout' })
+  const retrieval = page.getByRole('region', { name: 'Candidate retrieval · development validation' })
+  const firstCells = (region: ReturnType<Page['getByRole']>) => region.locator('tbody tr td:first-child')
+  await expect(firstCells(original)).toHaveText(['high', 'low', 'unknown'])
+  await expect(firstCells(retrieval)).toHaveText(['beta', 'alpha'])
+  await original.getByRole('button', { name: 'Sort by auc', exact: true }).click()
+  await expect(firstCells(original)).toHaveText(['low', 'high', 'unknown'])
+  await expect(firstCells(retrieval)).toHaveText(['beta', 'alpha'])
+  await expect(original.locator('th[aria-sort="descending"]')).toContainText('auc')
+  await original.getByRole('button', { name: 'Sort by auc', exact: true }).click()
+  await expect(firstCells(original)).toHaveText(['high', 'low', 'unknown'])
+  await expect(original.locator('th[aria-sort="ascending"]')).toContainText('auc')
+  await expect(page.getByText('Selected local report is missing.', { exact: true })).toBeVisible()
+  await expect(page.getByText('Report is incomplete or invalid.', { exact: true })).toBeVisible()
+})
+
+test('research tables remain inside a horizontal scroll container at mobile width', async ({ page }) => {
+  await openResearchEvidence(page, {
+    original: { status: 'missing' }, expanded: { status: 'missing' },
+    ablation: evidenceRun({ combined: {
+      auc: 0.51, mrr: 0.27, ndcg_at_5: 0.3, ndcg_at_10: 0.42,
+      cohorts: { none: { scored_impressions: 10, ndcg_at_10: 0.2 } },
+      interval: { delta: 0.02, ci95: [0.01, 0.03] },
+    } }),
+    retrieval: { status: 'missing' },
+  })
+  await page.setViewportSize({ width: 390, height: 844 })
+  const region = page.getByRole('region', { name: 'Feature ablation · development validation' })
+  await expect(region).toBeVisible()
+  await expect(region.getByText('combined · research champion', { exact: true })).toBeVisible()
+  await expect(region.getByText('0.0200 [0.0100, 0.0300]', { exact: true })).toBeAttached()
+  const table = region.locator('.data-table-wrap')
+  const dimensions = await table.evaluate(element => ({
+    width: element.clientWidth, contentWidth: element.scrollWidth,
+    documentWidth: document.documentElement.scrollWidth, viewport: window.innerWidth,
+  }))
+  expect(dimensions.contentWidth).toBeGreaterThan(dimensions.width)
+  expect(dimensions.documentWidth).toBeLessThanOrEqual(dimensions.viewport + 1)
+})
