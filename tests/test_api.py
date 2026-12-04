@@ -1,5 +1,6 @@
 import json
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from urllib.parse import parse_qs, urlsplit
 from uuid import UUID, uuid4
@@ -250,6 +251,31 @@ def test_impression_events_are_idempotent_and_distinguish_preview_from_publisher
         assert exc.status_code == 404
     else:
         raise AssertionError("another profile must not write to this impression")
+
+
+def test_concurrent_event_idempotency_on_sqlite(tmp_path, monkeypatch):
+    monkeypatch.setattr(api, "DB_PATH", tmp_path / "concurrent-events.sqlite")
+    monkeypatch.setattr(api, "fetch_headlines", lambda _category, *, country="", force_refresh=False: ([], "demo"))
+    api.initialize_db()
+    impression_id, article_id = str(uuid4()), "world-01"
+    with api.connect() as db:
+        db.execute("INSERT INTO impressions(id, profile_id, created_at, source_mode, ranking_mode, surface) VALUES (?, ?, ?, ?, ?, ?)",
+                   (impression_id, "new", datetime.now(timezone.utc).isoformat(), "test", "test", "for_you"))
+        db.execute("INSERT INTO impression_items(impression_id, article_id, position, article_data) VALUES (?, ?, ?, ?)",
+                   (impression_id, article_id, 1, '{"id":"world-01"}'))
+    payload = api.EventRequest(event_id=uuid4(), impression_id=impression_id, profile_id="new",
+                               article_id=article_id, event_type="preview_open")
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(lambda _: api.record_event(payload), range(8)))
+    assert sum(not result["duplicate"] for result in results) == 1
+    assert sum(result["duplicate"] for result in results) == 7
+
+    exposure = api.ExposureRequest(event_id=uuid4(), impression_id=impression_id,
+                                   profile_id="new", article_id=article_id)
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        exposures = list(pool.map(lambda _: api.record_exposure(exposure), range(8)))
+    assert sum(not result["duplicate"] for result in exposures) == 1
+    assert sum(result["duplicate"] for result in exposures) == 7
 
 
 def test_health_checks_the_artifact_loader_instead_of_file_presence(tmp_path, monkeypatch):

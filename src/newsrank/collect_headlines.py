@@ -8,7 +8,8 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import news_source
+from . import news_source, storage
+from .postgres_migrations import migrate_postgresql
 
 CATEGORIES = ("general", "world", "business", "technology", "science", "health", "sports", "entertainment")
 FIELDS = ("id", "title", "category", "source_name", "url", "image_url", "published_at", "provider_name")
@@ -26,36 +27,42 @@ def collect(db_path: Path, categories=("general",), *, fetch=None, now=None):
     if now.tzinfo is None:
         raise ValueError("now must be timezone-aware")
     now = now.astimezone(timezone.utc)
-    db_path = Path(db_path)
-    db_path.parent.mkdir(parents=True, exist_ok=True)
     fetch = fetch or news_source._request_gdelt
-    with sqlite3.connect(db_path, timeout=10) as db:
+    config = storage.DatabaseConfig.from_env(db_path)
+    with storage.open_database(config, write=True) as db:
+        if config.backend == "postgresql":
+            migrate_postgresql(db)
         db.execute("CREATE TABLE IF NOT EXISTS collected_headlines (url TEXT PRIMARY KEY, metadata TEXT NOT NULL, last_seen TEXT NOT NULL)")
         db.execute("CREATE TABLE IF NOT EXISTS collection_status (category TEXT PRIMARY KEY, last_attempt TEXT NOT NULL, last_success TEXT, status TEXT NOT NULL)")
-        result = {}
-        for category in categories:
-            try:
-                articles = fetch(category)
-                if not isinstance(articles, list):
-                    raise ValueError("Invalid provider response")
-                # Adapter enforces HTTPS and bounds; do not store descriptions or bodies.
-                for article in articles[:10]:
-                    if not isinstance(article, dict) or not str(article.get("url", "")).startswith("https://"):
-                        continue
-                    metadata = {key: article.get(key) for key in FIELDS}
-                    previous = db.execute("SELECT metadata FROM collected_headlines WHERE url=?", (article["url"],)).fetchone()
-                    try:
-                        collection_categories = set(json.loads(previous[0]).get("collection_categories", [])) if previous else set()
-                    except (TypeError, ValueError, json.JSONDecodeError):
-                        collection_categories = set()
-                    collection_categories.add(category)
-                    metadata["collection_categories"] = sorted(collection_categories & set(CATEGORIES))
-                    db.execute("INSERT INTO collected_headlines VALUES (?, ?, ?) ON CONFLICT(url) DO UPDATE SET metadata=excluded.metadata, last_seen=excluded.last_seen", (article["url"], json.dumps(metadata), now.isoformat()))
-                db.execute("INSERT INTO collection_status VALUES (?, ?, ?, 'ok') ON CONFLICT(category) DO UPDATE SET last_attempt=excluded.last_attempt, last_success=excluded.last_success, status='ok'", (category, now.isoformat(), now.isoformat()))
-                result[category] = "ok"
-            except (OSError, ValueError, TimeoutError, news_source.NewsSourceError):
+    result = {}
+    for category in categories:
+        # Provider requests are made before opening a database transaction.
+        try:
+            articles = fetch(category)
+            if not isinstance(articles, list):
+                raise ValueError("Invalid provider response")
+        except (OSError, ValueError, TimeoutError, news_source.NewsSourceError):
+            with storage.open_database(config, write=True) as db:
                 db.execute("INSERT INTO collection_status VALUES (?, ?, NULL, 'unavailable') ON CONFLICT(category) DO UPDATE SET last_attempt=excluded.last_attempt, status='unavailable'", (category, now.isoformat()))
-                result[category] = "unavailable"
+            result[category] = "unavailable"
+            continue
+        with storage.open_database(config, write=True) as db:
+            # Adapter enforces HTTPS and bounds; do not store descriptions or bodies.
+            for article in articles[:10]:
+                if not isinstance(article, dict) or not str(article.get("url", "")).startswith("https://"):
+                    continue
+                metadata = {key: article.get(key) for key in FIELDS}
+                previous = db.execute("SELECT metadata FROM collected_headlines WHERE url=?", (article["url"],)).fetchone()
+                try:
+                    collection_categories = set(json.loads(previous[0]).get("collection_categories", [])) if previous else set()
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    collection_categories = set()
+                collection_categories.add(category)
+                metadata["collection_categories"] = sorted(collection_categories & set(CATEGORIES))
+                db.execute("INSERT INTO collected_headlines VALUES (?, ?, ?) ON CONFLICT(url) DO UPDATE SET metadata=excluded.metadata, last_seen=excluded.last_seen", (article["url"], json.dumps(metadata), now.isoformat()))
+            db.execute("INSERT INTO collection_status VALUES (?, ?, ?, 'ok') ON CONFLICT(category) DO UPDATE SET last_attempt=excluded.last_attempt, last_success=excluded.last_success, status='ok'", (category, now.isoformat(), now.isoformat()))
+        result[category] = "ok"
+    with storage.open_database(config, write=True) as db:
         db.execute("DELETE FROM collected_headlines WHERE last_seen < ?", ((now - CACHE_RETENTION).isoformat(),))
     return result
 
@@ -66,11 +73,11 @@ def read_cache(db_path: Path, category: str, *, now=None):
     if now.tzinfo is None or category not in CATEGORIES:
         raise ValueError("A supported category and timezone-aware time are required")
     now = now.astimezone(timezone.utc)
-    db_path = Path(db_path)
-    if not db_path.exists():
+    config = storage.DatabaseConfig.from_env(db_path)
+    if config.backend == "sqlite" and not Path(db_path).exists():
         return {"articles": [], "status": "empty", "cached_at": None, "last_success": None}
     cutoff = now - CACHE_RETENTION
-    with sqlite3.connect(db_path, timeout=10) as db:
+    with storage.open_database(config) as db:
         try:
             rows = db.execute("SELECT metadata, last_seen FROM collected_headlines ORDER BY last_seen DESC LIMIT 100").fetchall()
             status = db.execute("SELECT last_success FROM collection_status WHERE category=?", (category,)).fetchone()
@@ -78,7 +85,8 @@ def read_cache(db_path: Path, category: str, *, now=None):
             return {"articles": [], "status": "empty", "cached_at": None, "last_success": None}
     articles = []
     timestamps = []
-    for raw, seen_at in rows:
+    for row in rows:
+        raw, seen_at = row["metadata"], row["last_seen"]
         try:
             timestamp = datetime.fromisoformat(seen_at).astimezone(timezone.utc)
             item = json.loads(raw)

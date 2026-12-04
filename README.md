@@ -10,7 +10,7 @@ flowchart LR
     API -->|cached metadata| NEWS[FreeNewsApi if configured + GDELT + optional RSS/GNews]
     NEWS -->|publisher title, URL, source and date| API
     API --> FEAT[src/newsrank/features.py]
-    API --> DB[(Local SQLite profiles, impressions, events)]
+    API --> DB[(SQLite by default; PostgreSQL when explicitly configured)]
     TSV[MIND-small TSV files] --> INGEST[Validate + versioned Parquet]
     INGEST --> REPLAY[Chronological impression replay]
     REPLAY --> FEAT
@@ -54,7 +54,7 @@ uvicorn newsrank.api:app --reload --app-dir src --port 8001 --env-file .env
 
 The NewsRank frontend has its own fixed port, `5175`; browser tests use `5176`. The API allows the NewsRank origin by default, so no extra CORS setting is needed. If you choose a different frontend port, set `$env:NEWSRANK_CORS_ORIGINS="http://127.0.0.1:<port>"` in the API PowerShell before starting Uvicorn.
 
-Keep `.env` local; it is ignored by Git. The frontend never receives provider keys. Cards show publisher images when a source supplies a secure image URL, and use NewsRank artwork as a fallback; all cards show publisher/date and link to the original story. NewsRank does not verify claims in linked stories. FreeNewsApi.io does not guarantee freshness or uptime, and its terms leave article and image rights with publishers; attribution is recommended and full-article republication is prohibited. Keep this a local demo and review provider and publisher terms before public deployment.
+Keep `.env` local; it is ignored by Git. The frontend never receives provider keys. SQLite is the default backend. To use PostgreSQL, set `NEWSRANK_DB_BACKEND=postgresql` and `NEWSRANK_DATABASE_URL` in the backend environment; migrations run at API startup, and `/api/ready` reports the selected backend. The frontend never receives the database URL. Cards show publisher images when a source supplies a secure image URL, and use NewsRank artwork as a fallback; all cards show publisher/date and link to the original story. NewsRank does not verify claims in linked stories. FreeNewsApi.io does not guarantee freshness or uptime, and its terms leave article and image rights with publishers; attribution is recommended and full-article republication is prohibited. Keep this a local demo and review provider and publisher terms before public deployment.
 
 ### Frontend
 

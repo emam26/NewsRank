@@ -1,11 +1,11 @@
-"""Ordered PostgreSQL schema corresponding to the current SQLite schema v2.
+"""Ordered PostgreSQL schema corresponding to the current SQLite schema.
 
 Fresh PostgreSQL databases only. Do not import local reader histories here.
 The caller must keep the transaction open for the whole migration.
 """
 from datetime import datetime, timezone
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 MIGRATIONS = {
     1: (
         "CREATE TABLE profiles (id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL)",
@@ -25,6 +25,11 @@ MIGRATIONS = {
         "CREATE TABLE collected_headlines (url TEXT PRIMARY KEY, metadata TEXT NOT NULL, last_seen TEXT NOT NULL)",
         "CREATE TABLE collection_status (category TEXT PRIMARY KEY, last_attempt TEXT NOT NULL, last_success TEXT, status TEXT NOT NULL)",
     ),
+    3: (
+        "CREATE TABLE event_id_registry (event_id TEXT PRIMARY KEY, event_kind TEXT NOT NULL CHECK (event_kind IN ('interaction', 'feedback')), impression_id TEXT NOT NULL REFERENCES impressions(id) ON DELETE CASCADE, profile_id TEXT NOT NULL, article_id TEXT NOT NULL, event_type TEXT NOT NULL)",
+        "INSERT INTO event_id_registry(event_id, event_kind, impression_id, profile_id, article_id, event_type) SELECT event_id, 'interaction', impression_id, profile_id, article_id, event_type FROM events ON CONFLICT DO NOTHING",
+        "INSERT INTO event_id_registry(event_id, event_kind, impression_id, profile_id, article_id, event_type) SELECT event_id, 'feedback', impression_id, profile_id, article_id, event_type FROM feedback_events ON CONFLICT DO NOTHING",
+    ),
 }
 
 
@@ -40,6 +45,8 @@ def migrate_postgresql(db):
     if versions != list(range(1, len(versions) + 1)) or len(versions) > SCHEMA_VERSION:
         raise RuntimeError("Unsupported or incomplete PostgreSQL migration history")
     for version in range(len(versions) + 1, SCHEMA_VERSION + 1):
+        if version == 3 and db.execute("SELECT 1 FROM events e JOIN feedback_events f ON f.event_id=e.event_id LIMIT 1").fetchone():
+            raise RuntimeError("An event ID is already used by both interaction and feedback history")
         for statement in MIGRATIONS[version]:
             db.execute(statement)
         db.execute("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)",

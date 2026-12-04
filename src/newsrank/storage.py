@@ -1,7 +1,7 @@
-"""Explicit local SQLite / experimental PostgreSQL storage foundation.
+"""Shared SQLite / PostgreSQL transaction interface for the API and collector.
 
-This module is not yet wired into the Reader API or collector. Queries must be
-trusted application SQL; only values may come from users. No implicit fallback.
+Queries must be trusted application SQL; only values may come from users. A
+configured PostgreSQL failure never falls back to a local SQLite database.
 """
 from __future__ import annotations
 
@@ -142,12 +142,13 @@ class Connection:
 
 
 @contextmanager
-def open_database(config: DatabaseConfig):
+def open_database(config: DatabaseConfig, *, write=False):
     """Open one bounded transaction, commit on success, roll back on error.
 
     PostgreSQL has a process-local cap of eight concurrent connections. This is
     not a connection pool; deployment still requires a measured worker budget.
-    No configured PostgreSQL failure falls back to a local database.
+    For SQLite, write=True reserves the writer slot before application queries;
+    read transactions remain deferred. No PostgreSQL failure falls back to SQLite.
     """
     if config.backend == "sqlite":
         config.sqlite_path.parent.mkdir(parents=True, exist_ok=True)
@@ -155,7 +156,7 @@ def open_database(config: DatabaseConfig):
             raw.row_factory = sqlite3.Row
             raw.execute("PRAGMA foreign_keys = ON")
             with raw:
-                raw.execute("BEGIN")
+                raw.execute("BEGIN IMMEDIATE" if write else "BEGIN")
                 yield Connection("sqlite", raw)
         return
 

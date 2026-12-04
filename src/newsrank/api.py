@@ -36,6 +36,8 @@ from .news_source import (
 from .related import related_coverage
 from .public_sessions import issue_session, verify_session
 from .collect_headlines import CATEGORIES as COLLECTION_CATEGORIES, read_cache as read_collected_headlines
+from . import storage
+from .postgres_migrations import migrate_postgresql
 
 ROOT = Path(__file__).resolve().parents[2]
 DB_PATH = Path(os.getenv("NEWSRANK_DB_PATH", ROOT / "data" / "newsrank.db"))
@@ -164,12 +166,10 @@ async def enforce_request_bounds(request: Request, call_next):
     return response
 
 
-def connect() -> sqlite3.Connection:
-    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    db = sqlite3.connect(DB_PATH, timeout=10)
-    db.row_factory = sqlite3.Row
-    db.execute("PRAGMA foreign_keys = ON")
-    return db
+def connect(*, write=False):
+    """Open one bounded transaction against the explicitly configured backend."""
+    config = storage.DatabaseConfig.from_env(DB_PATH)
+    return storage.open_database(config, write=write)
 
 
 def _remember_live_articles(articles: list[dict]) -> None:
@@ -412,18 +412,31 @@ def _apply_sqlite_migrations(db) -> int:
         db.execute("CREATE TABLE IF NOT EXISTS collection_status (category TEXT PRIMARY KEY, last_attempt TEXT NOT NULL, last_success TEXT, status TEXT NOT NULL)")
         db.execute("INSERT INTO schema_migrations(version, applied_at) VALUES (2, ?)", (datetime.now(timezone.utc).isoformat(),))
         current = 2
+    if current < 3:
+        collision = db.execute("SELECT 1 FROM events e JOIN feedback_events f ON f.event_id=e.event_id LIMIT 1").fetchone()
+        if collision:
+            raise RuntimeError("An event ID is already used by both interaction and feedback history")
+        db.execute("CREATE TABLE event_id_registry (event_id TEXT PRIMARY KEY, event_kind TEXT NOT NULL CHECK (event_kind IN ('interaction', 'feedback')), impression_id TEXT NOT NULL REFERENCES impressions(id) ON DELETE CASCADE, profile_id TEXT NOT NULL, article_id TEXT NOT NULL, event_type TEXT NOT NULL)")
+        db.execute("INSERT OR IGNORE INTO event_id_registry(event_id, event_kind, impression_id, profile_id, article_id, event_type) SELECT event_id, 'interaction', impression_id, profile_id, article_id, event_type FROM events")
+        db.execute("INSERT OR IGNORE INTO event_id_registry(event_id, event_kind, impression_id, profile_id, article_id, event_type) SELECT event_id, 'feedback', impression_id, profile_id, article_id, event_type FROM feedback_events")
+        db.execute("INSERT INTO schema_migrations(version, applied_at) VALUES (3, ?)", (datetime.now(timezone.utc).isoformat(),))
+        current = 3
     return current
 
 
 def initialize_db() -> None:
-    with connect() as db:
-        _apply_sqlite_migrations(db)
+    with connect(write=True) as db:
+        config = storage.DatabaseConfig.from_env(DB_PATH)
+        if config.backend == "postgresql":
+            migrate_postgresql(db)
+        else:
+            _apply_sqlite_migrations(db)
         profiles = [
             ("technology", "Technology reader", "Starts with technology headlines; story interactions shape the feed"),
             ("sports", "Sports reader", "Starts with sports headlines; story interactions shape the feed"),
             ("new", "New reader", "Starts with general headlines and no interaction history"),
         ]
-        db.executemany("INSERT OR IGNORE INTO profiles VALUES (?, ?, ?)", profiles)
+        db.executemany("INSERT INTO profiles VALUES (?, ?, ?) ON CONFLICT(id) DO NOTHING", profiles)
         db.executemany("UPDATE profiles SET description=? WHERE id=?", [(item[2], item[0]) for item in profiles])
         seed_state = db.execute("SELECT value FROM app_state WHERE key='demo_history_seeded'").fetchone()
         if seed_state is None:
@@ -467,7 +480,7 @@ def _cleanup_expired_public_sessions_if_due() -> None:
         if now_monotonic - last_public_session_cleanup < 600:
             return
         now = datetime.now(timezone.utc).isoformat()
-        with connect() as db:
+        with connect(write=True) as db:
             _expire_public_sessions(db, now)
         last_public_session_cleanup = now_monotonic
 
@@ -574,7 +587,8 @@ def readiness():
             schema_version = db.execute("SELECT COALESCE(MAX(version), 0) FROM schema_migrations").fetchone()[0]
     except Exception as error:
         raise HTTPException(status_code=503, detail="API storage or runtime configuration is not ready") from error
-    return {"status": "ready", "database": "sqlite", "schema_version": schema_version, "public_demo": PUBLIC_DEMO_MODE}
+    backend = storage.DatabaseConfig.from_env(DB_PATH).backend
+    return {"status": "ready", "database": backend, "schema_version": schema_version, "public_demo": PUBLIC_DEMO_MODE}
 
 
 @app.post("/api/session")
@@ -597,7 +611,7 @@ def create_public_session(request: Request, response: Response):
     expires_at = datetime.fromtimestamp(session["expires_at"], timezone.utc).isoformat()
     session_hash = hashlib.sha256(session["session_id"].encode("ascii")).hexdigest()
     now = datetime.now(timezone.utc).isoformat()
-    with connect() as db:
+    with connect(write=True) as db:
         _expire_public_sessions(db, now)
         db.execute("INSERT INTO profiles(id, name, description) VALUES (?, ?, ?)",
                    (profile_id, "Private demo reader", "This browser session has an isolated local demo history"))
@@ -886,7 +900,7 @@ def feed(
     metadata = snapshot["metadata"]
     impression_id = str(uuid4())
     created_at = datetime.now(timezone.utc).isoformat()
-    with connect() as db:
+    with connect(write=True) as db:
         db.execute("INSERT INTO impressions(id, profile_id, created_at, source_mode, ranking_mode, surface) VALUES (?, ?, ?, ?, ?, ?)",
                    (impression_id, profile_id, created_at, metadata["source_mode"], metadata["ranking_mode"], metadata["surface"]))
         db.executemany(
@@ -955,7 +969,7 @@ def search(payload: SearchRequest, request: Request = None):
 
     impression_id = str(uuid4())
     created_at = datetime.now(timezone.utc).isoformat()
-    with connect() as db:
+    with connect(write=True) as db:
         db.execute(
             "INSERT INTO impressions(id, profile_id, created_at, source_mode, ranking_mode, surface) VALUES (?, ?, ?, ?, ?, ?)",
             (impression_id, payload.profile_id, created_at, source_mode, f"{(provider or 'search').lower().replace('.', '').replace(' ', '_')}_search", "search"),
@@ -989,7 +1003,7 @@ def record_event(payload: EventRequest, request: Request = None):
         raise HTTPException(status_code=401, detail="A valid reader session is required")
     event_id, impression_id = str(payload.event_id), str(payload.impression_id)
     feedback_types = {"save", "unsave", "hide", "unhide"}
-    with connect() as db:
+    with connect(write=True) as db:
         if payload.event_type in feedback_types:
             item = db.execute(
                 "SELECT 1 FROM impression_items ii JOIN impressions i ON i.id=ii.impression_id WHERE ii.impression_id=? AND ii.article_id=? AND i.profile_id=?",
@@ -997,42 +1011,17 @@ def record_event(payload: EventRequest, request: Request = None):
             ).fetchone()
             if not item:
                 raise HTTPException(status_code=404, detail="Article is not part of this profile's impression")
-
-            previous = db.execute(
-                "SELECT impression_id, profile_id, article_id, event_type FROM feedback_events WHERE event_id=?",
-                (event_id,),
-            ).fetchone()
-            if previous:
-                if (previous["impression_id"], previous["profile_id"], previous["article_id"], previous["event_type"]) != (impression_id, payload.profile_id, payload.article_id, payload.event_type):
-                    raise HTTPException(status_code=409, detail="Event ID was already used for a different interaction")
+            duplicate = _claim_event_id(db, event_id, "feedback", impression_id, payload.profile_id, payload.article_id, payload.event_type)
+            if duplicate:
                 return {"ok": True, "duplicate": True, "event_id": event_id, "event_type": payload.event_type}
-
-            previous_action = db.execute("SELECT 1 FROM events WHERE event_id=?", (event_id,)).fetchone()
-            if previous_action:
-                raise HTTPException(status_code=409, detail="Event ID was already used for a different interaction")
-
             inserted = db.execute(
-                "INSERT OR IGNORE INTO feedback_events(event_id, impression_id, profile_id, article_id, event_type, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                "INSERT INTO feedback_events(event_id, impression_id, profile_id, article_id, event_type, created_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
                 (event_id, impression_id, payload.profile_id, payload.article_id, payload.event_type,
                  datetime.now(timezone.utc).isoformat()),
             )
-            if inserted.rowcount == 0:
-                previous = db.execute(
-                    "SELECT impression_id, profile_id, article_id, event_type FROM feedback_events WHERE event_id=?",
-                    (event_id,),
-                ).fetchone()
-                if previous and (previous["impression_id"], previous["profile_id"], previous["article_id"], previous["event_type"]) == (impression_id, payload.profile_id, payload.article_id, payload.event_type):
-                    return {"ok": True, "duplicate": True, "event_id": event_id, "event_type": payload.event_type}
+            if inserted.rowcount != 1:
                 raise HTTPException(status_code=409, detail="Event ID was already used for a different interaction")
             return {"ok": True, "duplicate": False, "event_id": event_id, "event_type": payload.event_type}
-
-        previous = db.execute("SELECT impression_id, profile_id, article_id, event_type FROM events WHERE event_id=?", (event_id,)).fetchone()
-        if previous:
-            if (previous["impression_id"], previous["profile_id"], previous["article_id"], previous["event_type"]) != (impression_id, payload.profile_id, payload.article_id, payload.event_type):
-                raise HTTPException(status_code=409, detail="Event ID was already used for a different interaction")
-            return {"ok": True, "duplicate": True, "event_id": event_id}
-        if db.execute("SELECT 1 FROM feedback_events WHERE event_id=?", (event_id,)).fetchone():
-            raise HTTPException(status_code=409, detail="Event ID was already used for a different interaction")
         item = db.execute(
             "SELECT ii.article_data, ii.publisher_link_available FROM impression_items ii JOIN impressions i ON i.id=ii.impression_id WHERE ii.impression_id=? AND ii.article_id=? AND i.profile_id=?",
             (impression_id, payload.article_id, payload.profile_id),
@@ -1044,12 +1033,34 @@ def record_event(payload: EventRequest, request: Request = None):
         profile = db.execute("SELECT id FROM profiles WHERE id=?", (payload.profile_id,)).fetchone()
         if not profile:
             raise HTTPException(status_code=404, detail="Profile not found")
-        db.execute(
-            "INSERT INTO events(event_id, impression_id, profile_id, article_id, event_type, created_at, article_data) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        duplicate = _claim_event_id(db, event_id, "interaction", impression_id, payload.profile_id, payload.article_id, payload.event_type)
+        if duplicate:
+            return {"ok": True, "duplicate": True, "event_id": event_id}
+        inserted = db.execute(
+            "INSERT INTO events(event_id, impression_id, profile_id, article_id, event_type, created_at, article_data) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
             (event_id, impression_id, payload.profile_id, payload.article_id, payload.event_type,
              datetime.now(timezone.utc).isoformat(), item["article_data"]),
         )
+        if inserted.rowcount != 1:
+            raise HTTPException(status_code=409, detail="Event ID was already used for a different interaction")
     return {"ok": True, "duplicate": False, "event_id": event_id}
+
+
+def _claim_event_id(db, event_id: str, event_kind: str, impression_id: str, profile_id: str, article_id: str, event_type: str) -> bool:
+    """Atomically claim an interaction ID and report an exact retry as duplicate."""
+    inserted = db.execute(
+        "INSERT INTO event_id_registry(event_id, event_kind, impression_id, profile_id, article_id, event_type) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+        (event_id, event_kind, impression_id, profile_id, article_id, event_type),
+    )
+    if inserted.rowcount == 1:
+        return False
+    previous = db.execute(
+        "SELECT event_kind, impression_id, profile_id, article_id, event_type FROM event_id_registry WHERE event_id=?",
+        (event_id,),
+    ).fetchone()
+    if previous and (previous["event_kind"], previous["impression_id"], previous["profile_id"], previous["article_id"], previous["event_type"]) == (event_kind, impression_id, profile_id, article_id, event_type):
+        return True
+    raise HTTPException(status_code=409, detail="Event ID was already used for a different interaction")
 
 
 @app.post("/api/exposures")
@@ -1060,7 +1071,7 @@ def record_exposure(payload: ExposureRequest, request: Request = None):
     elif PUBLIC_DEMO_MODE:
         raise HTTPException(status_code=401, detail="A valid reader session is required")
     impression_id = str(payload.impression_id)
-    with connect() as db:
+    with connect(write=True) as db:
         item = db.execute(
             "SELECT 1 FROM impression_items ii JOIN impressions i ON i.id=ii.impression_id WHERE ii.impression_id=? AND ii.article_id=? AND i.profile_id=?",
             (impression_id, payload.article_id, payload.profile_id),
@@ -1080,7 +1091,7 @@ def record_exposure(payload: ExposureRequest, request: Request = None):
         if previous:
             return {"ok": True, "duplicate": True, "event_id": previous["event_id"]}
         inserted = db.execute(
-            "INSERT OR IGNORE INTO exposures(impression_id, article_id, event_id, profile_id, created_at) VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO exposures(impression_id, article_id, event_id, profile_id, created_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
             (impression_id, payload.article_id, str(payload.event_id), payload.profile_id,
              datetime.now(timezone.utc).isoformat()),
         )
@@ -1136,7 +1147,7 @@ def clear_interaction_history(profile_id: str = Query(...), request: Request = N
         authorize_profile(request, profile_id)
     elif PUBLIC_DEMO_MODE:
         raise HTTPException(status_code=401, detail="A valid reader session is required")
-    with connect() as db:
+    with connect(write=True) as db:
         if db.execute("SELECT 1 FROM profiles WHERE id=?", (profile_id,)).fetchone() is None:
             raise HTTPException(status_code=404, detail="Profile not found")
         deleted_events = db.execute("DELETE FROM events WHERE profile_id=?", (profile_id,)).rowcount
@@ -1161,7 +1172,7 @@ def click(article_id: str, payload: ClickRequest, request: Request = None):
     if article is None:
         raise HTTPException(status_code=404, detail="Article not found")
     history_item = {key: article[key] for key in ("id", "title", "category") if key in article}
-    with connect() as db:
+    with connect(write=True) as db:
         profile = db.execute("SELECT id FROM profiles WHERE id=?", (payload.profile_id,)).fetchone()
         if profile is None:
             raise HTTPException(status_code=404, detail="Profile not found")
@@ -1227,9 +1238,9 @@ def engagement_metrics(request: Request = None):
         ).fetchall()
         positions = db.execute(
             """SELECT ii.position, COUNT(*) AS served,
-                SUM(EXISTS(SELECT 1 FROM exposures ex WHERE ex.impression_id=ii.impression_id AND ex.article_id=ii.article_id)) AS exposed,
-                SUM(EXISTS(SELECT 1 FROM events ev WHERE ev.impression_id=ii.impression_id AND ev.article_id=ii.article_id AND ev.event_type='preview_open')) AS previewed,
-                SUM(EXISTS(SELECT 1 FROM events ev WHERE ev.impression_id=ii.impression_id AND ev.article_id=ii.article_id AND ev.event_type='publisher_click')) AS publisher_clicked
+                SUM(CASE WHEN EXISTS(SELECT 1 FROM exposures ex WHERE ex.impression_id=ii.impression_id AND ex.article_id=ii.article_id) THEN 1 ELSE 0 END) AS exposed,
+                SUM(CASE WHEN EXISTS(SELECT 1 FROM events ev WHERE ev.impression_id=ii.impression_id AND ev.article_id=ii.article_id AND ev.event_type='preview_open') THEN 1 ELSE 0 END) AS previewed,
+                SUM(CASE WHEN EXISTS(SELECT 1 FROM events ev WHERE ev.impression_id=ii.impression_id AND ev.article_id=ii.article_id AND ev.event_type='publisher_click') THEN 1 ELSE 0 END) AS publisher_clicked
                 FROM impression_items ii JOIN impressions i ON i.id=ii.impression_id
                 WHERE i.surface IN ('for_you', 'headlines')
                 GROUP BY ii.position ORDER BY ii.position"""

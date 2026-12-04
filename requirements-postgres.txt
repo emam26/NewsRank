@@ -1,2 +1,2 @@
-# Optional PostgreSQL driver; integrate into serving requirements after verification.
+# Standalone PostgreSQL driver for research-only environments; serving requirements include it.
 psycopg[binary]>=3.3,<4

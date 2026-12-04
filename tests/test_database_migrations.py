@@ -23,7 +23,32 @@ def test_legacy_sqlite_schema_is_upgraded_once_and_persists_data(tmp_path, monke
         assert db.execute("SELECT COUNT(*) FROM clicks WHERE article_id='story-1'").fetchone()[0] == 1
         assert db.execute("SELECT COUNT(*) FROM public_sessions").fetchone()[0] == 0
 
-    assert versions == [1, 2]
+    assert versions == [1, 2, 3]
+    with api.connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM event_id_registry").fetchone()[0] == 0
+        assert db.execute("SELECT COUNT(*) FROM schema_migrations WHERE version=3").fetchone()[0] == 1
     assert {"article_data", "event_type"} <= click_columns
     assert "surface" in impression_columns
     assert "publisher_link_available" in item_columns
+
+
+def test_event_registry_migration_backfills_existing_interactions(tmp_path, monkeypatch):
+    path = tmp_path / "version-two.sqlite"
+    monkeypatch.setattr(api, "DB_PATH", path)
+    with api.connect() as db:
+        api._apply_sqlite_migrations(db)
+        db.execute("DROP TABLE event_id_registry")
+        db.execute("DELETE FROM schema_migrations WHERE version=3")
+        db.execute("INSERT INTO impressions VALUES (?, ?, ?, ?, ?, ?)",
+                   ("migration-impression", "new", "2026-12-04T00:00:00+00:00", "test", "test", "for_you"))
+        db.execute("INSERT INTO impression_items(impression_id, article_id, position, article_data) VALUES (?, ?, ?, ?)",
+                   ("migration-impression", "migration-story", 1, "{}"))
+        db.execute("INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?)",
+                   ("migration-interaction", "migration-impression", "new", "migration-story", "preview_open", "2026-12-04T00:00:00+00:00", "{}"))
+        db.execute("INSERT INTO feedback_events VALUES (?, ?, ?, ?, ?, ?)",
+                   ("migration-feedback", "migration-impression", "new", "migration-story", "save", "2026-12-04T00:00:00+00:00"))
+        assert api._apply_sqlite_migrations(db) == 3
+        rows = db.execute("SELECT event_id, event_kind FROM event_id_registry ORDER BY event_id").fetchall()
+        assert [tuple(row) for row in rows] == [
+            ("migration-feedback", "feedback"), ("migration-interaction", "interaction")
+        ]

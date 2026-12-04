@@ -1,0 +1,27 @@
+# Local integration override. Set synthetic values for both variables before use.
+services:
+  api:
+    environment:
+      NEWSRANK_DB_BACKEND: postgresql
+      NEWSRANK_DATABASE_URL: ${NEWSRANK_DATABASE_URL:?Set NEWSRANK_DATABASE_URL to the isolated PostgreSQL database}
+    depends_on:
+      db:
+        condition: service_healthy
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: newsrank_test
+      POSTGRES_DB: newsrank_test
+      POSTGRES_PASSWORD: ${NEWSRANK_TEST_DB_PASSWORD:?Set a synthetic local test password}
+    ports:
+      - "127.0.0.1::5432"
+    volumes:
+      - newsrank-test-postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U newsrank_test -d newsrank_test"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+volumes:
+  newsrank-test-postgres:
