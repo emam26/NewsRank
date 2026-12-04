@@ -28,11 +28,72 @@ DEFINITIONS = {
     "prior_smoothed_ctr": "(prior candidate clicks+1)/(prior candidate impressions+20); unseen=0.05",
 }
 LIVE_BLOCKERS = (
-    "Point-in-time hashing and IDF are unavailable in live serving.",
-    "Global candidate impressions and MIND-equivalent clicks are unavailable; viewport, preview and publisher events differ.",
-    "First observed candidate time is not publisher publication time.",
-    "Live categories, history ordering, truncation and duplicate interactions lack validated MIND parity.",
+    "Text similarity uses a fixed hashing vocabulary and IDF updated from strictly earlier MIND candidates; serving uses request-local TF-IDF.",
+    "Popularity is global prior MIND click history; serving only has local profile events, and preview opens/publisher clicks are not MIND clicks.",
+    "CTR uses candidate impressions as its denominator; serving records feed impressions and viewport exposures with different meanings.",
+    "First-seen candidate availability is not publisher publication time.",
+    "MIND categories and live provider categories have not been aligned and validated.",
+    "MIND history ordering, full-history use, and duplicate handling are not yet equivalent to the serving history window and event stream.",
 )
+
+FEATURE_SPECS = {
+    "recent_popularity": {
+        "source": "MIND candidate clicks observed strictly before the current impression",
+        "formula": "log(1 + number of clicks for this article in [t-24h, t))",
+        "window": "24 hours; the current impression and all same-timestamp impressions are excluded",
+        "missing": "0 when no earlier clicks are observed",
+        "required_state": "global article click timestamps from earlier MIND impressions",
+    },
+    "content_similarity": {
+        "source": "candidate title and the reader's pre-impression clicked-news history",
+        "formula": "cosine similarity between title vectors using fixed hashing and point-in-time IDF",
+        "window": "all available history in the MIND behavior row; IDF counts strictly earlier candidate impressions",
+        "missing": "0 for empty or unknown history",
+        "required_state": "history article titles, fixed hashing vectorizer, earlier-candidate document frequencies",
+    },
+    "category_interest": {
+        "source": "MIND category labels for the candidate and known history articles",
+        "formula": "count of known history items in the candidate category / count of known history items",
+        "window": "the full pre-impression history; repeated history IDs count as repeated entries",
+        "missing": "0 when no history item has a known category",
+        "required_state": "MIND category taxonomy and ordered pre-impression history",
+    },
+    "first_seen_age_hours": {
+        "source": "first earlier MIND impression containing the candidate",
+        "formula": "(t - first_seen_timestamp) in hours",
+        "window": "strictly earlier impressions; timestamp ties are unavailable at the current impression",
+        "missing": "0 when unseen, paired with first_seen_missing=1",
+        "required_state": "chronological candidate-impression timestamps",
+    },
+    "first_seen_missing": {
+        "source": "whether the candidate was present in any earlier MIND impression",
+        "formula": "1 when no first-seen timestamp exists, otherwise 0",
+        "window": "strictly earlier impressions",
+        "missing": "always 0 or 1; unseen candidates are 1",
+        "required_state": "chronological candidate-impression timestamps",
+    },
+    "clicks_last_1h": {
+        "source": "global MIND candidate clicks observed strictly before the current impression",
+        "formula": "number of clicks for this article in [t-1h, t)",
+        "window": "1 hour; click events exactly at the left boundary are included",
+        "missing": "0 when no earlier click is observed",
+        "required_state": "global article click timestamps from earlier MIND impressions",
+    },
+    "clicks_last_6h": {
+        "source": "global MIND candidate clicks observed strictly before the current impression",
+        "formula": "number of clicks for this article in [t-6h, t)",
+        "window": "6 hours; click events exactly at the left boundary are included",
+        "missing": "0 when no earlier click is observed",
+        "required_state": "global article click timestamps from earlier MIND impressions",
+    },
+    "prior_smoothed_ctr": {
+        "source": "global MIND clicks and candidate impressions observed strictly before the current impression",
+        "formula": "(prior candidate clicks + 1) / (prior candidate impressions + 20)",
+        "window": "all earlier impressions; current and same-timestamp impressions are excluded",
+        "missing": "0.05 when no prior candidate impression exists",
+        "required_state": "global candidate-impression and click counts from earlier MIND impressions",
+    },
+}
 
 
 def popularity_row(timestamp, first_seen, clicks_1h, clicks_6h, clicks, impressions):
@@ -56,6 +117,39 @@ def assemble(base, popularity):
     if not np.isfinite(result).all():
         raise ValueError("non-finite feature values")
     return result
+
+
+def compute_features(candidates, history, timestamp, *, articles, row_by_id, matrix,
+                     vectorizer, document_frequency, document_count, prior):
+    """Compute research features from a complete, strictly prior state snapshot.
+
+    This interface is intentionally not wired to live serving: the caller must
+    supply historical candidate impressions and MIND-equivalent click counts.
+    """
+    from sklearn.feature_extraction.text import HashingVectorizer
+    from .features import batch_candidate_features
+
+    if not isinstance(vectorizer, HashingVectorizer) or document_count < 0:
+        raise ValueError("point-in-time hashing state required")
+    df = np.asarray(document_frequency)
+    if df.ndim != 1 or len(df) != matrix.shape[1] or not np.isfinite(df).all() or (df < 0).any() or (df > document_count).any():
+        raise ValueError("invalid document frequencies")
+    ids = [str(item.get("id", "")) for item in candidates]
+    if any(item not in articles or item not in row_by_id or item not in prior for item in ids):
+        raise ValueError("candidate metadata or prior state missing")
+    popularity = {}
+    additional = []
+    for item in ids:
+        state = prior[item]
+        count = state["clicks_24h"]
+        if not np.isfinite(count) or count < 0:
+            raise ValueError("invalid 24-hour clicks")
+        popularity[item] = count
+        additional.append(popularity_row(timestamp, state["first_seen"], state["clicks_1h"],
+                                         state["clicks_6h"], state["clicks"], state["impressions"]))
+    base = batch_candidate_features(candidates, history, popularity, articles, vectorizer,
+                                    row_by_id, matrix, df, document_count)
+    return assemble(base, additional)
 
 
 def load_native_artifact(model_path: Path, manifest_path: Path):
