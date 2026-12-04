@@ -1,0 +1,2 @@
+# Optional PostgreSQL driver; integrate into serving requirements after verification.
+psycopg[binary]>=3.3,<4

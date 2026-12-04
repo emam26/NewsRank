@@ -57,3 +57,25 @@ Stop local containers while retaining their data volume:
 For a code rollback, restore the last reviewed source revision and rebuild the API image. Keep the named data volume unless the owner explicitly wants to erase it. Do not use docker compose down -v as a routine rollback.
 
 These Docker commands were not executed because Docker/Compose is unavailable. This local Compose file is not a cloud deployment recipe.
+
+## PostgreSQL storage foundation (integration pending)
+
+`src/newsrank/storage.py` defines the explicit SQLite/PostgreSQL transaction
+interface and `src/newsrank/postgres_migrations.py` defines a fresh PostgreSQL
+schema corresponding to SQLite v2. Timestamp strings and integer flags remain
+compatible with the existing schema. The connection cap is process-local
+(eight PostgreSQL connections), not a pool. These modules do **not** yet replace
+the API or collector's SQLite connections. Public deployment remains blocked.
+
+Install the optional dependency in the project virtual environment:
+`python -m pip install -r requirements-postgres.txt`. The new interface accepts
+`NEWSRANK_DB_BACKEND=postgresql` and `NEWSRANK_DATABASE_URL` together; it rejects
+missing or inconsistent backend configuration. Never put the URL in Git or logs.
+
+For the new isolated integration tests, set `NEWSRANK_TEST_POSTGRES_URL` in the
+local shell to the dedicated loopback PostgreSQL test database (database name
+starting with `newsrank_test`), then run
+`python -m pytest tests/test_storage.py -q`. The tests create and remove only
+their own unique synthetic schemas. Without that environment variable the real
+PostgreSQL cases skip. The Reader API, collector, concurrency and security suites
+must still be ported and verified against both backends.
