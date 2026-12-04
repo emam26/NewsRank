@@ -1,12 +1,18 @@
-name: PostgreSQL integration
+name: Release regression gates
 
 on:
   push:
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
-  postgres:
+  backend:
+    name: Backend regression and PostgreSQL
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     services:
       postgres:
         image: postgres:16
@@ -27,9 +33,102 @@ jobs:
         with:
           python-version: "3.11"
           cache: pip
-      - run: python -m pip install -r requirements-serving.txt pytest httpx
-      - run: python -m pip install -e .
-      - name: Run PostgreSQL integration tests on synthetic data
+      - name: Install backend and test dependencies
+        run: |
+          python -m pip install -r requirements-ml.txt -r requirements-serving.txt httpx
+          python -m pip install -e .
+      - name: Run full backend suite with synthetic PostgreSQL
         env:
           NEWSRANK_TEST_POSTGRES_URL: postgresql://newsrank_test:newsrank_synthetic_only@127.0.0.1:5432/newsrank_test
-        run: python -m pytest tests/test_storage.py tests/test_postgres_api_collector.py -q
+        run: python -m pytest -q
+
+  frontend:
+    name: Frontend build and browser tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install frontend dependencies
+        run: npm ci
+        working-directory: frontend
+      - name: Build production frontend
+        run: npm run build
+        working-directory: frontend
+      - name: Install Chromium for Playwright
+        run: npx playwright install --with-deps chromium
+        working-directory: frontend
+      - name: Run standard Reader and Model Studio browser suite
+        run: npm run test:e2e
+        working-directory: frontend
+      - name: Run public-reader browser workflow
+        env:
+          VITE_PUBLIC_DEMO_MODE: "true"
+        run: npm run test:e2e -- tests/e2e/public-demo-review.spec.ts
+        working-directory: frontend
+
+  container-browser:
+    name: PostgreSQL container and Reader smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      NEWSRANK_API_PORT: "18001"
+      NEWSRANK_TEST_DB_PASSWORD: newsrank_ci_synthetic_only
+      NEWSRANK_DATABASE_URL: postgresql://newsrank_test:newsrank_ci_synthetic_only@db:5432/newsrank_test
+      NEWSRANK_SESSION_SECRET: ci-only-synthetic-session-secret-at-least-32-bytes-long
+      NEWSRANK_PUBLIC_DEMO: "true"
+      NEWSRANK_COOKIE_SECURE: "false"
+      NEWSRANK_COOKIE_SAMESITE: lax
+      NEWSRANK_CORS_ORIGINS: http://127.0.0.1:5176
+      NEWSRANK_COLLECTION_INTERVAL_SECONDS: "0"
+      NEWSRANK_SMOKE_URL: http://127.0.0.1:18001
+      NEWSRANK_COMPOSE_PROJECT: newsrank-ci
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Validate both Compose configurations
+        run: |
+          docker compose -p newsrank-ci -f compose.yaml config --quiet
+          docker compose -p newsrank-ci -f compose.yaml -f compose.postgres.yaml config --quiet
+      - name: Build and start isolated PostgreSQL-backed API
+        run: docker compose -p newsrank-ci -f compose.yaml -f compose.postgres.yaml up --build -d
+      - name: Verify API readiness and least-privilege image
+        run: |
+          for attempt in $(seq 1 60); do
+            if curl --silent --fail http://127.0.0.1:18001/api/ready >/dev/null; then break; fi
+            sleep 1
+          done
+          curl --fail --show-error http://127.0.0.1:18001/api/ready
+          test "$(docker compose -p newsrank-ci -f compose.yaml -f compose.postgres.yaml exec -T api id -u)" = "10001"
+          docker compose -p newsrank-ci -f compose.yaml -f compose.postgres.yaml exec -T api python -c "import importlib.util; assert all(importlib.util.find_spec(name) is None for name in ('torch', 'sentence_transformers', 'lightgbm', 'xgboost', 'pandas'))"
+      - name: Verify Reader session, history, and restart persistence
+        run: python scripts/ci/container_smoke.py
+      - name: Install frontend dependencies and build
+        run: |
+          npm ci
+          npm run build
+        working-directory: frontend
+      - name: Install Chromium for PostgreSQL browser workflow
+        run: npx playwright install --with-deps chromium
+        working-directory: frontend
+      - name: Exercise desktop and phone Reader against PostgreSQL
+        env:
+          NEWSRANK_PG_BROWSER_SMOKE: "true"
+          VITE_PUBLIC_DEMO_MODE: "true"
+          VITE_API_URL: http://127.0.0.1:18001
+        run: npm run test:e2e -- tests/e2e/postgres-reader-workflow.spec.ts
+        working-directory: frontend
+      - name: Stop only this disposable CI stack
+        if: always()
+        run: docker compose -p newsrank-ci -f compose.yaml -f compose.postgres.yaml down -v
