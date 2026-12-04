@@ -15,6 +15,7 @@ from scipy.sparse import csr_matrix
 from sklearn.metrics.pairwise import cosine_similarity
 
 from .features import article_text
+from .lightweight_contract import popularity_row
 
 FEATURE_GROUP_NAMES = {
     "history_features": ("history_length", "subcategory_affinity", "recent_title_tfidf_similarity"),
@@ -153,9 +154,8 @@ class ExperimentFeatures:
         hourly_clicks, six_hour_clicks = (counts for _, _, counts in self._windows)
         for index, item in enumerate(article_ids):
             first_seen = self._first_seen.get(item)
-            age = (timestamp - first_seen).total_seconds() / 3600 if first_seen is not None else 0.0
-            smoothed_ctr = (self._clicks[item] + CTR_PRIOR_CLICKS) / (self._exposures[item] + CTR_PRIOR_IMPRESSIONS)
-            popularity_features[index] = age, first_seen is None, hourly_clicks[item], six_hour_clicks[item], smoothed_ctr
+            popularity_features[index] = popularity_row(timestamp, first_seen, hourly_clicks[item], six_hour_clicks[item],
+                                                       self._clicks[item], self._exposures[item])
 
         profiles = np.zeros((len(FEATURE_GROUP_NAMES["semantic_features"]), MINILM_DIMENSIONS), dtype=np.float32)
         for index, items in enumerate((history[-SEMANTIC_HISTORY_SIZE:], recent_history)):

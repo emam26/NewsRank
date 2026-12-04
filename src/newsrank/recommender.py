@@ -104,6 +104,8 @@ def rank_articles(
         ranker = _load_ranker() if use_ranker else None
         try:
             scores = ranker.predict(np.asarray(features, dtype=float)) if ranker is not None else [rank_score(row) for row in features]
+            if len(scores) != len(features) or not np.isfinite(scores).all():
+                raise ValueError("invalid prediction scores")
         except Exception as exc:
             _MODEL_LOAD_STATE.update(status="invalid", reason=f"prediction_error:{type(exc).__name__}")
             _load_ranker.cache_clear()
