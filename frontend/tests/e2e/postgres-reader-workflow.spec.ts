@@ -5,6 +5,24 @@ const apiBase = process.env.VITE_API_URL || 'http://127.0.0.1:8001'
 test.skip(process.env.NEWSRANK_PG_BROWSER_SMOKE !== 'true', 'Run separately against the isolated PostgreSQL-backed API.')
 test.setTimeout(120_000)
 
+// Retain sanitized API failure evidence in CI when an actual browser workflow
+// fails. In particular, distinguish rate limiting and authorization from a
+// rendering timeout. These tests use disposable synthetic reader sessions.
+test.beforeEach(async ({ page }, testInfo) => {
+  const failures: string[] = []
+  page.on('response', response => {
+    const url = new URL(response.url())
+    if (url.origin === new URL(apiBase).origin && url.pathname.startsWith('/api/') && response.status() >= 400) {
+      failures.push(`${response.request().method()} ${url.pathname} HTTP ${response.status()}`)
+      if (failures.length > 100) failures.shift()
+    }
+  })
+  page.on('close', () => {
+    if (failures.length) console.log('Sanitized browser API failures:\n' + failures.join('\n'))
+  })
+  await testInfo.attach('api-failure-log-policy', { body: 'Only API method, path and status are logged on page close.', contentType: 'text/plain' })
+})
+
 async function readerState(page: import('@playwright/test').Page) {
   return page.evaluate(async (base) => {
     const profiles = await fetch(`${base}/api/profiles`, { credentials: 'include' }).then((response) => response.json())
@@ -167,7 +185,7 @@ test('PostgreSQL Reader search and every Model Studio page work against the real
   await page.locator('form.news-search').getByRole('button', { name: 'Search', exact: true }).click()
   const response = await searchResponse
   expect(response.status()).toBe(200)
-  expect(response.request().postDataJSON()).toMatchObject({ query: 'science news', timespan: '7d' })
+  expect(response.request().postDataJSON()).toMatchObject({ query: 'science news', timespan: '7d', country: '' })
   const result = await response.json()
   expect(result.surface).toBe('search')
   expect(['live', 'live_cached', 'unavailable']).toContain(result.source_mode)

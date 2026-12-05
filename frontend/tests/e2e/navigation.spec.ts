@@ -341,7 +341,7 @@ test('search uses a POST body and saved searches reopen from My library', async 
   await expect.poll(() => tracking.searchExposureImpressions.length).toBeGreaterThan(0)
   expect(tracking.searchRequests).toHaveLength(1)
   expect(tracking.searchRequests[0].url.search).toBe('')
-  expect(tracking.searchRequests[0].body).toMatchObject({ query: 'climate policy', timespan: '7d', profile_id: 'technology' })
+  expect(tracking.searchRequests[0].body).toMatchObject({ query: 'climate policy', timespan: '7d', profile_id: 'technology', country: '' })
   await page.getByRole('button', { name: 'Refresh results' }).click()
   await expect.poll(() => tracking.searchRequests).toHaveLength(2)
   await expect(page.getByRole('button', { name: 'Read preview: Search: climate policy' })).toBeVisible()

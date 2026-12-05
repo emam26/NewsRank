@@ -391,7 +391,7 @@ export default function App() {
     try {
       const response = await fetch(`${API}/api/search`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, credentials: API_CREDENTIALS,
-        body: JSON.stringify({ query: normalizedQuery, profile_id: profileId, country: country || null, timespan, refresh: forceRefresh }),
+        body: JSON.stringify({ query: normalizedQuery, profile_id: profileId, country: country || '', timespan, refresh: forceRefresh }),
         cache: 'no-store',
       })
       const body = await response.json()
