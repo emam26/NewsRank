@@ -2,6 +2,10 @@
 
 The main account flow is email/password. Signup asks for full name, email, password and confirmation. Login asks for email and password. Optional Google sign-in is a separate identity flow and does not need to be enabled for passwords. Guests can continue without an account.
 
+## Quick local UI preview without credentials
+
+Start the normal Vite development server on loopback with `VITE_PUBLIC_DEMO_MODE` unset (or false). On the landing page click Log in, then click Log in again with both fields empty. This opens the existing local demo Reader without a credential request or authenticated identity. Signup remains a real account form. The shortcut is unavailable in production builds, on non-loopback hosts, and in public-reader mode. The API is unchanged; actual headlines still need the existing local backend. Both auth pages use the same Continue with Google label.
+
 ## Local Windows preview
 
 Use the existing dev worktree and a disposable database. Start in the worktree root. The setup below assumes the existing Python environment has been activated. Use the same host (127.0.0.1) in both terminals.

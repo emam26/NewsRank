@@ -10,14 +10,19 @@ test('public sign-up and login pages do not pretend unconfigured OAuth is availa
     await expect(page.getByLabel(name, {exact:true})).toBeVisible()
   }
   await expect(page.getByRole('button', {name:'Create account', exact:true})).toBeDisabled()
-  await expect(page.getByRole('button', {name:'Sign up with Google'})).toBeDisabled()
+  await expect(page.getByRole('button', {name:'Continue with Google'})).toBeDisabled()
   await expect(page.getByRole('status')).toContainText('not configured')
   await page.getByRole('link', {name:'Log in',exact:true}).click()
   await expect(page).toHaveURL(/\/login$/)
   await expect(page.getByLabel('Email address', {exact:true})).toBeVisible()
   await expect(page.getByLabel('Password', {exact:true})).toBeVisible()
   await expect(page.getByLabel('Full name', {exact:true})).toHaveCount(0)
-  await expect(page.getByRole('button', {name:'Log in',exact:true})).toBeDisabled()
+  if (process.env.VITE_PUBLIC_DEMO_MODE === 'true') {
+    await expect(page.getByRole('button', {name:'Log in',exact:true})).toBeDisabled()
+  } else {
+    await expect(page.getByRole('button', {name:'Log in',exact:true})).toBeEnabled()
+    await expect(page.getByText('Local development preview:', {exact:false})).toBeVisible()
+  }
   await expect(page.getByRole('button', {name:'Continue with Google'})).toBeDisabled()
   await expect(page.getByRole('link', {name:'Continue as a guest'})).toHaveAttribute('href','/reader')
 })
@@ -46,7 +51,7 @@ test('password forms work independently of Google and validate confirmation', as
   await page.getByLabel('Confirm password',{exact:true}).fill('wrong confirmation')
   const create = page.getByRole('button',{name:'Create account',exact:true})
   await expect(create).toBeEnabled()
-  await expect(page.getByRole('button',{name:'Sign up with Google'})).toBeDisabled()
+  await expect(page.getByRole('button',{name:'Continue with Google'})).toBeDisabled()
   await page.getByRole('button',{name:'Show password',exact:true}).click()
   await expect(page.getByLabel('Password',{exact:true})).toHaveAttribute('type','text')
   await page.getByRole('button',{name:'Hide password',exact:true}).click()
@@ -61,4 +66,28 @@ test('password forms work independently of Google and validate confirmation', as
   await page.getByRole('button',{name:'Log in',exact:true}).click()
   await expect(page.getByRole('alert')).toHaveText('Incorrect email or password.')
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBeTruthy()
+})
+
+
+test('empty login enters only the local demo Reader without an authentication request', async ({ page }) => {
+  test.skip(process.env.VITE_PUBLIC_DEMO_MODE === 'true', 'Local development preview only')
+  let loginPosts = 0
+  await page.route('**/api/auth/**', route => {
+    if (route.request().url().endsWith('/login')) loginPosts++
+    return route.fulfill({json:{enabled:false,provider:'google',password_enabled:false},headers:{
+      'Access-Control-Allow-Origin':'http://127.0.0.1:'+(process.env.NEWSRANK_TEST_PORT||'5176'),
+      'Access-Control-Allow-Credentials':'true',
+    }})
+  })
+  await page.goto('/')
+  await page.getByRole('link', {name:'Log in',exact:true}).click()
+  await expect(page).toHaveURL(/\/login$/)
+  await page.getByLabel('Email address',{exact:true}).fill('reader@example.org')
+  await page.getByRole('button',{name:'Log in',exact:true}).click()
+  await expect(page.getByRole('alert')).toContainText('Leave both fields empty')
+  await page.getByLabel('Email address',{exact:true}).fill('')
+  await page.getByRole('button',{name:'Log in',exact:true}).click()
+  await expect(page).toHaveURL(/\/reader$/)
+  await expect(page.getByRole('navigation',{name:'Reader navigation'})).toBeVisible()
+  expect(loginPosts).toBe(0)
 })

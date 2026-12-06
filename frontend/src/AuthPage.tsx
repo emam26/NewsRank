@@ -5,6 +5,11 @@ import './auth.css'
 const API = (import.meta.env.VITE_API_URL ?? 'http://127.0.0.1:8001').replace(/\/$/, '')
 const publicReader = import.meta.env.VITE_PUBLIC_DEMO_MODE === 'true'
 
+// Only Vite's loopback, non-public local demo can enter the existing guest Reader
+// from the empty login form. This creates no authenticated account or admin session.
+const localPreview = import.meta.env.DEV && !publicReader
+  && ['localhost', '127.0.0.1', '[::1]'].includes(window.location.hostname)
+
 export default function AuthPage() {
   const signup = window.location.pathname.replace(/\/+$/, '') === '/signup'
   const [status, setStatus] = useState<'checking' | 'ready' | 'disabled' | 'offline'>('checking')
@@ -30,10 +35,21 @@ export default function AuthPage() {
 
   async function submitCredentials(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (!passwordReady || busy) return
+    if (busy) return
     setFormError('')
     const values = new FormData(event.currentTarget)
+    const email = String(values.get('email') || '').trim()
     const password = String(values.get('password') || '')
+    if (!signup && localPreview && !email && !password) {
+      window.location.assign('/reader')
+      return
+    }
+    if (!passwordReady) {
+      setFormError(!signup && localPreview
+        ? 'Leave both fields empty to enter the local preview, or configure authentication to test real credentials.'
+        : 'Account sign-in is not configured.')
+      return
+    }
     const confirmation = String(values.get('confirm_password') || '')
     if (signup && password !== confirmation) {
       setFormError('Passwords do not match.')
@@ -85,12 +101,12 @@ export default function AuthPage() {
           </label>}
           <label className="auth-field" htmlFor="auth-email">
             <span>Email address</span>
-            <input id="auth-email" name="email" type="email" autoComplete="email" placeholder="you@example.com" maxLength={254} required />
+            <input id="auth-email" name="email" type="email" autoComplete="email" placeholder="you@example.com" maxLength={254} required={signup || !localPreview} />
           </label>
           <div className="auth-field">
             <label htmlFor="auth-password">Password</label>
             <div className="password-input">
-              <input id="auth-password" name="password" type={showPassword ? 'text' : 'password'} autoComplete={signup ? 'new-password' : 'current-password'} placeholder={signup ? 'Create a strong password' : 'Enter your password'} minLength={signup ? 15 : undefined} maxLength={128} required aria-describedby={signup ? 'password-hint' : undefined} />
+              <input id="auth-password" name="password" type={showPassword ? 'text' : 'password'} autoComplete={signup ? 'new-password' : 'current-password'} placeholder={signup ? 'Create a strong password' : 'Enter your password'} minLength={signup ? 15 : undefined} maxLength={128} required={signup || !localPreview} aria-describedby={signup ? 'password-hint' : undefined} />
               <button type="button" aria-label={showPassword ? 'Hide password' : 'Show password'} onClick={() => setShowPassword(value => !value)}>{showPassword ? 'Hide' : 'Show'}</button>
             </div>
             {signup && <small id="password-hint">Use at least 15 characters. A passphrase works well.</small>}
@@ -103,16 +119,16 @@ export default function AuthPage() {
             </div>
           </div>}
           {formError && <p className="auth-notice credential-error" role="alert">{formError}</p>}
-          <button className="button primary credential-submit" type="submit" disabled={!passwordReady || busy}>
+          <button className="button primary credential-submit" type="submit" disabled={busy || (!passwordReady && (signup || !localPreview))}>
             {busy ? (signup ? 'Creating account…' : 'Logging in…') : signup ? 'Create account' : 'Log in'}
           </button>
-          {!passwordReady && <small className="credential-hint">{status === 'checking' ? 'Checking account service…' : status === 'offline' ? 'Account service is offline. Start the backend to sign in.' : 'Email and password sign-in is not enabled in this environment.'}</small>}
+          {!signup && localPreview ? <small className="credential-hint">Local development preview: leave both fields empty and select Log in to open the Reader as a demo user.</small> : !passwordReady && <small className="credential-hint">{status === 'checking' ? 'Checking account service…' : status === 'offline' ? 'Account service is offline. Start the backend to sign in.' : 'Email and password sign-in is not enabled in this environment.'}</small>}
         </form>
         <div className="auth-divider"><span>or continue with</span></div>
         <form className="google-form" method="post" action={API + '/api/auth/google/start'}>
           <button className="button auth-google" disabled={status !== 'ready'} type="submit">
             <svg className="google-mark" viewBox="0 0 48 48" aria-hidden="true" style={{stroke:'none',fill:'none'}}><path fill="#4285F4" d="M43.61 24.46c0-1.36-.12-2.66-.34-3.92H24v7.43h11.03a9.43 9.43 0 0 1-4.09 6.18v5.14h6.63c3.88-3.58 6.04-8.85 6.04-14.83Z"/><path fill="#34A853" d="M24 44c5.51 0 10.13-1.83 13.51-4.71l-6.63-5.14c-1.83 1.23-4.18 1.96-6.88 1.96-5.33 0-9.85-3.6-11.46-8.44H5.7v5.3A20 20 0 0 0 24 44Z"/><path fill="#FBBC05" d="M12.54 27.67a12 12 0 0 1 0-7.34v-5.3H5.7a20 20 0 0 0 0 17.94l6.84-5.3Z"/><path fill="#EA4335" d="M24 11.89c2.99 0 5.66 1.03 7.77 3.05l5.83-5.83C34.12 5.86 29.5 4 24 4A20 20 0 0 0 5.7 15.03l6.84 5.3c1.61-4.84 6.13-8.44 11.46-8.44Z"/></svg>
-            {signup ? 'Sign up with Google' : 'Continue with Google'}
+            Continue with Google
           </button>
         </form>
         <div className="auth-status" role="status">
