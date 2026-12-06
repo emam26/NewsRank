@@ -184,7 +184,7 @@ async function stubApi(page: Page, withMore = false, withExposureFlags = false, 
 
 test('loads the Reader, opens Model Studio, and returns to the Reader', async ({ page }) => {
   await stubApi(page)
-  await page.goto('/')
+  await page.goto('/reader')
 
   await expect(page.getByRole('heading', { name: 'Good reading starts here.' })).toBeVisible()
   await expect(page.getByRole('heading', { name: 'Playwright smoke test story' })).toBeVisible()
@@ -200,7 +200,7 @@ test('loads the Reader, opens Model Studio, and returns to the Reader', async ({
 
 test('filters to stories without a prior viewport exposure', async ({ page }) => {
   await stubApi(page, false, true)
-  await page.goto('/')
+  await page.goto('/reader')
 
   await expect(page.getByText('Previously in view', { exact: true })).toBeVisible()
   await page.getByRole('button', { name: /No recorded exposure/ }).click()
@@ -212,7 +212,7 @@ test('filters to stories without a prior viewport exposure', async ({ page }) =>
 
 test('keeps an empty exposure filter from auto-loading pages', async ({ page }) => {
   const tracking = await stubApi(page, true, true, true)
-  await page.goto('/')
+  await page.goto('/reader')
   await page.getByRole('button', { name: /No recorded exposure/ }).click()
   await expect(page.getByText('No stories without recorded exposure', { exact: true })).toBeVisible()
   await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight))
@@ -225,7 +225,7 @@ test('keeps an empty exposure filter from auto-loading pages', async ({ page }) 
 
 test('records one viewport exposure after a story card remains visible', async ({ page }) => {
   const tracking = await stubApi(page)
-  await page.goto('/')
+  await page.goto('/reader')
   const card = page.getByTestId('story-card').first()
   await card.scrollIntoViewIfNeeded()
 
@@ -240,7 +240,7 @@ test('records one viewport exposure after a story card remains visible', async (
 
 test('loads another page while scrolling and records it against its own impression', async ({ page }) => {
   const tracking = await stubApi(page, true)
-  await page.goto('/')
+  await page.goto('/reader')
   await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight))
 
   await expect(page.getByRole('button', { name: 'Read preview: Second paged story' })).toBeVisible()
@@ -256,7 +256,7 @@ test('loads another page while scrolling and records it against its own impressi
 test('continues scrolling when every story in the first page is hidden', async ({ page }) => {
   const tracking = await stubApi(page, true)
   await page.addInitScript(() => localStorage.setItem('newsrank.hidden.v1', JSON.stringify({ technology: ['playwright-story-1'] })))
-  await page.goto('/')
+  await page.goto('/reader')
 
   await expect(page.getByRole('heading', { name: 'Second paged story' })).toBeVisible()
   expect(tracking.feedRequests.some((url) => url.searchParams.has('cursor'))).toBe(true)
@@ -264,7 +264,7 @@ test('continues scrolling when every story in the first page is hidden', async (
 
 test('shows scores from the feed and actual evaluation response fields', async ({ page }) => {
   await stubApi(page)
-  await page.goto('/')
+  await page.goto('/reader')
   await page.getByRole('banner').getByRole('button', { name: 'Model Studio' }).click()
   await page.getByRole('navigation', { name: 'Model Studio navigation' }).getByRole('button', { name: 'Ranking inspector' }).click()
   await expect(page.getByText('0.735', { exact: true })).toBeVisible()
@@ -285,7 +285,7 @@ test('shows scores from the feed and actual evaluation response fields', async (
 
 test('starts without an implicit topic boost and follows topics into For You', async ({ page }) => {
   const tracking = await stubApi(page)
-  await page.goto('/')
+  await page.goto('/reader')
 
   await expect.poll(() => tracking.feedRequests.length).toBeGreaterThan(0)
   expect(tracking.feedRequests[0].searchParams.has('preferred_topics')).toBe(false)
@@ -298,7 +298,7 @@ test('starts without an implicit topic boost and follows topics into For You', a
 
 test('sends local topic preferences and hidden stories with feed requests', async ({ page }) => {
   const tracking = await stubApi(page)
-  await page.goto('/')
+  await page.goto('/reader')
   await page.getByRole('button', { name: 'Reading preferences' }).click()
   await page.getByRole('button', { name: 'Sports', exact: true }).click()
   await expect.poll(() => tracking.feedRequests.some((url) => url.searchParams.get('preferred_topics')?.includes('sports'))).toBe(true)
@@ -315,7 +315,7 @@ test('sends local topic preferences and hidden stories with feed requests', asyn
 
 test('country selector requests country-focused headlines and shows the active country', async ({ page }) => {
   const tracking = await stubApi(page)
-  await page.goto('/')
+  await page.goto('/reader')
 
   await page.getByLabel('News country').selectOption('BD')
 
@@ -325,7 +325,7 @@ test('country selector requests country-focused headlines and shows the active c
 
 test('search uses a POST body and saved searches reopen from My library', async ({ page }) => {
   const tracking = await stubApi(page)
-  await page.goto('/')
+  await page.goto('/reader')
   await page.getByRole('navigation', { name: 'Reader navigation' }).getByRole('button', { name: 'Search' }).click()
   await page.getByLabel('Search query').fill('climate policy')
   await page.getByLabel('Search time range').selectOption('7d')
@@ -381,7 +381,7 @@ test('search uses a POST body and saved searches reopen from My library', async 
 
 test('publisher mutes and topic spread are sent with feed requests', async ({ page }) => {
   const tracking = await stubApi(page)
-  await page.goto('/')
+  await page.goto('/reader')
   await page.getByRole('button', { name: 'Reading preferences' }).click()
   await page.getByLabel('Muted publisher names or domains').fill('example.com')
   await page.getByLabel('Topic spread').selectOption('broad')
@@ -397,7 +397,7 @@ test('Reader backup exports only browser-local profile data', async ({ page }) =
     localStorage.setItem('newsrank.hidden.v1', JSON.stringify({ technology: ['hidden-1'] }))
   })
   await stubApi(page)
-  await page.goto('/')
+  await page.goto('/reader')
   await page.getByRole('button', { name: 'Reading preferences' }).click()
   const downloadPromise = page.waitForEvent('download')
   await page.getByRole('button', { name: 'Export JSON' }).click()
@@ -422,7 +422,7 @@ async function openResearchEvidence(page: Page, response: Record<string, unknown
     status: 200, contentType: 'application/json',
     headers: { 'access-control-allow-origin': '*' }, body: JSON.stringify(response),
   }))
-  await page.goto('/')
+  await page.goto('/reader')
   await page.getByRole('banner').getByRole('button', { name: 'Model Studio' }).click()
   await page.getByRole('navigation', { name: 'Model Studio navigation' }).getByRole('button', { name: 'Evaluations' }).click()
   await expect(page.getByRole('region', { name: 'Research experiment evidence' })).toBeVisible()

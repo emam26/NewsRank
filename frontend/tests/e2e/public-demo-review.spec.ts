@@ -35,7 +35,7 @@ test('public demo boots an isolated profile and saves blinded human labels local
     await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(body) })
   })
 
-  await page.goto('/')
+  await page.goto('/reader')
   await expect(page.getByRole('heading', { name: 'Live headline 1' })).toBeVisible()
   expect(sessionPosts).toBe(1)
   await page.getByRole('banner').getByRole('button', { name: 'Model Studio' }).click()

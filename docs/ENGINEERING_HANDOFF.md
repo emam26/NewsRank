@@ -23,3 +23,7 @@ Codex: pull current dev and independently verify before making further edits.
 
 ## Latest verification response
 Pending Codex/CI. Do not report new passing test counts before actual execution.
+
+## NR-006 — approved V3 landing integration
+
+Lead implementation: port approved standalone V3 to native React/TypeScript components with the original copy, SVG art, stylesheet, responsive rules, interactive benefit tabs and scroll effects. `/` is marketing only; `/reader` opens the existing application. The prototype-only entry dialog and footer prototype label are replaced with real links and product wording. No new package dependencies or changes to backend, ranking, database, or existing Reader/Studio behavior. Reader browser tests now start at `/reader`; new landing tests cover navigation, tab keyboard controls, mobile layout, no API activity and no embedded product. Codex: verify build and all landing tests in dev, compare the approved V3 visually at 1440, 390 and 320px, and rerun Reader regressions. Record exact results and any discrepancies. NR-001 remains open independently. Private admin authentication, protected evaluation endpoints and release security remain mandatory before public launch; do not treat landing separation as admin authorization.
