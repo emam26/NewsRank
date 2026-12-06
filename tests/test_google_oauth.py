@@ -90,5 +90,5 @@ def test_oauth_disabled_by_default(tmp_path, monkeypatch):
     monkeypatch.delenv("NEWSRANK_GOOGLE_OAUTH_ENABLED", raising=False)
     monkeypatch.setattr(api, "DB_PATH", tmp_path / "disabled.sqlite")
     with TestClient(api.app) as client:
-        assert client.get("/api/auth/status").json() == {"enabled": False, "provider": "google"}
+        assert client.get("/api/auth/status").json() == {"enabled": False, "provider": "google", "password_enabled": False}
         assert client.post("/api/auth/google/start").status_code == 503

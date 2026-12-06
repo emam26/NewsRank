@@ -5,9 +5,9 @@ The caller must keep the transaction open for the whole migration.
 """
 from datetime import datetime, timezone
 
-from .account_schema import ACCOUNT_SCHEMA
+from .account_schema import ACCOUNT_SCHEMA, PASSWORD_SCHEMA
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 MIGRATIONS = {
     1: (
         "CREATE TABLE profiles (id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL)",
@@ -41,6 +41,7 @@ MIGRATIONS = {
         "CREATE TABLE collection_leases (name TEXT PRIMARY KEY, owner TEXT NOT NULL, expires_at TEXT NOT NULL)",
     ),
     6: ACCOUNT_SCHEMA,
+    7: PASSWORD_SCHEMA,
 }
 
 

@@ -24,7 +24,7 @@ def test_legacy_sqlite_schema_is_upgraded_once_and_persists_data(tmp_path, monke
         assert db.execute("SELECT COUNT(*) FROM clicks WHERE article_id='story-1'").fetchone()[0] == 1
         assert db.execute("SELECT COUNT(*) FROM public_sessions").fetchone()[0] == 0
 
-    assert versions == [1, 2, 3, 4, 5, 6]
+    assert versions == [1, 2, 3, 4, 5, 6, 7]
     with api.connect() as db:
         assert db.execute("SELECT COUNT(*) FROM event_id_registry").fetchone()[0] == 0
         assert db.execute("SELECT COUNT(*) FROM schema_migrations WHERE version=3").fetchone()[0] == 1
@@ -49,7 +49,7 @@ def test_event_registry_migration_backfills_existing_interactions(tmp_path, monk
                    ("migration-interaction", "migration-impression", "new", "migration-story", "preview_open", "2026-12-04T00:00:00+00:00", "{}"))
         db.execute("INSERT INTO feedback_events VALUES (?, ?, ?, ?, ?, ?)",
                    ("migration-feedback", "migration-impression", "new", "migration-story", "save", "2026-12-04T00:00:00+00:00"))
-        assert api._apply_sqlite_migrations(db) == 6
+        assert api._apply_sqlite_migrations(db) == 7
         rows = db.execute("SELECT event_id, event_kind FROM event_id_registry ORDER BY event_id").fetchall()
         assert [tuple(row) for row in rows] == [
             ("migration-feedback", "feedback"), ("migration-interaction", "interaction")

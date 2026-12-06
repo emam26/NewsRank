@@ -9,3 +9,4 @@ lightgbm>=4.5,<5
 pytest>=8,<9
 google-auth>=2.40,<3
 requests>=2.32,<3
+email-validator>=2.2,<3

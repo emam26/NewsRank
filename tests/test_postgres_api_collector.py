@@ -191,7 +191,7 @@ def test_postgres_readiness_and_public_session_isolation(postgres_api, monkeypat
     monkeypatch.setattr(api, "COOKIE_SECURE", True)
     readiness = api.readiness()
     assert readiness["database"] == "postgresql"
-    assert readiness["schema_version"] == api.EXPECTED_SCHEMA_VERSION == 6
+    assert readiness["schema_version"] == api.EXPECTED_SCHEMA_VERSION == 7
     with TestClient(api.app, base_url="https://testserver") as first, TestClient(api.app, base_url="https://testserver") as second:
         assert first.get("/api/ready").json()["database"] == "postgresql"
         profile_a = first.post("/api/session").json()["profile"]["id"]
@@ -259,3 +259,8 @@ def test_postgres_collection_respects_an_active_database_lease(postgres_api, mon
 def test_google_account_roundtrip_postgres(postgres_api, monkeypatch):
     from test_google_oauth import account_roundtrip
     account_roundtrip(monkeypatch)
+
+
+def test_password_roundtrip_postgres(postgres_api, monkeypatch):
+    from test_password_auth import password_roundtrip
+    password_roundtrip(monkeypatch)

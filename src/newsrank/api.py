@@ -37,7 +37,7 @@ from .news_source import (
 )
 from .related import related_coverage
 from .public_sessions import issue_session, verify_session
-from .account_schema import ACCOUNT_SCHEMA
+from .account_schema import ACCOUNT_SCHEMA, PASSWORD_SCHEMA
 from . import account_auth
 from . import collect_headlines, storage
 from .collect_headlines import CATEGORIES as COLLECTION_CATEGORIES, read_cache as read_collected_headlines
@@ -172,6 +172,8 @@ def validate_runtime_config() -> None:
     collection_interval_seconds()
     if account_auth.enabled():
         account_auth.configuration()
+    if account_auth.password_enabled():
+        account_auth.password_configuration()
     if "*" in configured_origins:
         raise RuntimeError("NEWSRANK_CORS_ORIGINS cannot contain a wildcard")
     if PUBLIC_DEMO_MODE:
@@ -207,7 +209,7 @@ def current_public_session(request: Request) -> dict | None:
     with connect() as db:
         row = db.execute("SELECT expires_at FROM public_sessions WHERE session_hash=? AND profile_id=?",
                          (session_hash, profile_id)).fetchone()
-        if not row and account_auth.enabled():
+        if not row and account_auth.accounts_enabled():
             profile_id = f"account-{session['profile_id']}"
             row = db.execute("SELECT expires_at FROM oauth_sessions WHERE session_hash=? AND profile_id=?",
                              (session_hash, profile_id)).fetchone()
@@ -229,7 +231,7 @@ def authorize_profile(request: Request, requested_profile_id: str) -> None:
 
 @app.middleware("http")
 async def enforce_request_bounds(request: Request, call_next):
-    if (PRODUCTION_MODE or account_auth.enabled()) and request.url.path.rstrip("/") in account_auth.PRIVATE_ENDPOINTS:
+    if (PRODUCTION_MODE or account_auth.accounts_enabled()) and request.url.path.rstrip("/") in account_auth.PRIVATE_ENDPOINTS:
         return JSONResponse({"detail": "Not found"}, status_code=404, headers={"Cache-Control": "no-store"})
     if PUBLIC_DEMO_MODE and request.url.path.startswith("/api/"):
         retry_after = _rate_limit_retry_after(("public", _client_key(request)), PUBLIC_REQUESTS_PER_MINUTE)
@@ -561,6 +563,11 @@ def _apply_sqlite_migrations(db) -> int:
             db.execute(statement)
         db.execute("INSERT INTO schema_migrations(version, applied_at) VALUES (6, ?)", (datetime.now(timezone.utc).isoformat(),))
         current = 6
+    if current < 7:
+        for statement in PASSWORD_SCHEMA:
+            db.execute(statement)
+        db.execute("INSERT INTO schema_migrations(version, applied_at) VALUES (7, ?)", (datetime.now(timezone.utc).isoformat(),))
+        current = 7
     return current
 
 
@@ -686,7 +693,7 @@ class ExposureRequest(BaseModel):
 
 @app.get("/api/health")
 def health():
-    if PRODUCTION_MODE or account_auth.enabled():
+    if PRODUCTION_MODE or account_auth.accounts_enabled():
         return {"status": "ok"}
     model = get_ranker_status()
     return {
@@ -747,7 +754,7 @@ def create_public_session(request: Request, response: Response):
     except RuntimeError as error:
         raise HTTPException(status_code=503, detail="Public demo session configuration is unavailable") from error
     current = current_public_session(request)
-    privacy = {"private_studio": True} if PRODUCTION_MODE or account_auth.enabled() else {}
+    privacy = {"private_studio": True} if PRODUCTION_MODE or account_auth.accounts_enabled() else {}
     if current:
         response.headers["Cache-Control"] = "private, no-store"
         with connect() as db:
