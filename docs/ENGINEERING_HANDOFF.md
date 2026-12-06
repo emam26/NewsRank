@@ -1,0 +1,25 @@
+# Engineering handoff — NewsRank
+
+## Ownership and protocol
+- Lead: ChatGPT (primary implementation, architecture, prioritization, integration and review). Codex: delegated review, local verification, focused independent work and authorized experiments.
+- Shared integration and communication branch: `dev`. Fetch before working; use a short-lived task branch off current dev if editing; open a PR targeting dev or provide a commit for lead review. Report results in this file (or a linked PR), not in long transcripts. Preserve unrelated work. No force pushes or direct main changes. Only the owner approves publication to main, public deployment and any paid resources.
+- Start with AGENTS.md, README.md, docs/DEPLOYMENT_READINESS.md; follow the repository's orchestration and token-efficient skills. Avoid duplicate implementation and large context dumps.
+- Baseline: main `e3ec83a2813d65af922346f4a3a9b44b30374c57`. M1–M3 research implemented, M4 experimental contract, M5 evidence UI, M6 unwired shadow diagnostics, M7 local PostgreSQL and Docker groundwork. No live learned ranking, no public deployment. Research reports and licensed data remain local, ignored; do not invent metrics or accept terms for the owner.
+
+## Active task NR-001 — release regression (Codex verification)
+Status: lead candidate implementation on dev; **not verified**. Prior CI run: https://github.com/emam26/NewsRank/actions/runs/47545445739 (job 145752912989). Backend and ordinary frontend jobs passed; actual PostgreSQL container/browser job failed 2/3 cases. After reload feed/history logged HTTP 403; a mobile locator for Reader timed out. On source inspection React Strict Mode replays the session bootstrap effect, potentially creating two anonymous cookies and mismatching profile IDs; this is a hypothesis, not a confirmed cause of all 403s. CSS hides the return button's text at mobile widths. Lead changes share the in-flight public-session promise, guard inactive initialization effects, set an explicit mobile/desktop accessible name, and add stubbed public browser regression checks.
+
+Codex: pull current dev and independently verify before making further edits.
+1. Inspect the diff from the baseline and verify Strict Mode bootstraps once per mount, reload preserves the existing authenticated guest, separate browser contexts remain isolated, and local profile mode still works. Review real PostgreSQL test failure traces if needed (synthetic CI only; never publish cookies/IDs).
+2. Run backend pytest, frontend build, default Playwright, explicit public-demo Playwright and real PostgreSQL browser workflow per .github/workflows/postgres.yml. Use a unique disposable Compose project and synthetic data, not the user's existing DB. Repeat real browser runs to check intermittent failures. Confirm all three real tests, including Reader save/hide/restore/backup/preferences and all Studio pages, pass. No test weakening, timeout-only fixes, authorization bypass, or suppression of 403s.
+3. If failures remain, isolate root cause and report reproducible steps, sanitized method/path/status, exact commands, counts, commit and remaining blockers. Make only targeted fixes on a dev-based task branch if needed; lead integrates.
+4. Return concise verification in this file or a linked PR: commit SHA, command/results, verified behavior, open failures, and suggested next action. Do not merge main.
+
+## Queue after NR-001
+- NR-002 (lead): source reliability; inspect provider timeout/cache/refresh behavior and test cold, stale and unavailable paths without changing country semantics or making sample content look live. Codex can independently exercise GDELT egress and permitted fallback sources; record observed status, not claims of global outage.
+- NR-003 (lead): signed edge-to-origin identity, exact production trust boundary, spoof/bypass/replay/expiry tests, secure cookies, bounded rate limits; implement and verify before exposing API. No infrastructure provisioning.
+- NR-004: deployment staging plan and real target-host egress, backups/restore, sustained tests, source rights and zero-cost constraints. Owner approval required for hosting/public exposure.
+- NR-005: research follow-up, reproducible provenance, user-authorized data runs, live-domain feature parity, human relevance judgments and opt-in shadow evaluation. Never activate the learned live ranker until validated separately and approved. Offline MIND scores do not prove live-feed quality.
+
+## Latest verification response
+Pending Codex/CI. Do not report new passing test counts before actual execution.

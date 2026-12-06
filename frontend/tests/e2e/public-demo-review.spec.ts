@@ -11,11 +11,12 @@ test.skip(process.env.VITE_PUBLIC_DEMO_MODE !== 'true', 'Run with VITE_PUBLIC_DE
 
 test('public demo boots an isolated profile and saves blinded human labels locally', async ({ page }) => {
   let eventPosts = 0
+  let sessionPosts = 0
   await page.route(`${apiBase}/api/**`, async (route) => {
     const url = new URL(route.request().url())
     let body: unknown = {}
     switch (url.pathname) {
-      case '/api/session': body = { mode: 'public_demo', profile }; break
+      case '/api/session': sessionPosts += 1; body = { mode: 'public_demo', profile }; break
       case '/api/feed': body = { impression_id: 'live-impression', profile_id: profile.id, tab: 'for-you', category: 'all',
         history_count: 0, fallback: false, source_mode: 'live', source_message: 'Synthetic Playwright feed',
         ranking_mode: 'content_heuristic', articles, has_more: false, next_cursor: null }; break
@@ -36,6 +37,7 @@ test('public demo boots an isolated profile and saves blinded human labels local
 
   await page.goto('/')
   await expect(page.getByRole('heading', { name: 'Live headline 1' })).toBeVisible()
+  expect(sessionPosts).toBe(1)
   await page.getByRole('banner').getByRole('button', { name: 'Model Studio' }).click()
   await page.getByRole('button', { name: 'Evaluations', exact: true }).click()
   await expect(page.getByTestId('live-recommendation-review')).toBeVisible()
@@ -48,9 +50,14 @@ test('public demo boots an isolated profile and saves blinded human labels local
   expect(eventPosts).toBe(0)
 
   await page.reload()
+  await expect(page.getByRole('heading', { name: 'Live headline 1' })).toBeVisible()
+  expect(sessionPosts).toBe(2)
   await page.getByRole('banner').getByRole('button', { name: 'Model Studio' }).click()
   await page.getByRole('button', { name: 'Evaluations', exact: true }).click()
   await expect(page.getByTestId('live-review-candidate')).toHaveCount(20)
   await expect(page.getByRole('group', { name: 'Interest relevance for candidate 1', exact: true }).getByRole('button', { name: '2 · Direct' })).toHaveAttribute('aria-pressed', 'true')
   expect(eventPosts).toBe(0)
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.getByRole('button', { name: 'Reader', exact: true }).click()
+  await expect(page.getByRole('navigation', { name: 'Reader navigation' })).toBeVisible()
 })

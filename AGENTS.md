@@ -41,6 +41,10 @@ Build a small, interview-ready news recommender. The demo feed uses original sam
 - Prefer small, direct implementations. Add a dependency or abstraction only when it supports a required capability.
 - Follow the supplied reader and Model Studio mockup structure. Keep live source state, story-level reasons, offline evaluation, and serving evidence tied to API responses. GNews descriptions may appear as short subtitles; do not show RSS descriptions or FreeNewsApi article bodies.
 
+## Development coordination
+
+The owner has assigned ChatGPT as lead orchestrator and primary implementer; Codex supports bounded implementation, independent review, local tests, and licensed-data experiments when authorized. Use `dev` as the coordination and integration branch. Read [docs/ENGINEERING_HANDOFF.md](docs/ENGINEERING_HANDOFF.md) for the active task and evidence; update it concisely rather than duplicating project memory. Do not merge into `main` or deploy without owner approval. Never force-push shared branches.
+
 ## Reuse before reading
 
 Read this file first, then use `README.md` for setup and pipeline commands. Search the relevant source before opening whole files. Keep durable project facts here; keep detailed method and setup docs in README and link to them rather than copying them into this file.

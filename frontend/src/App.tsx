@@ -206,6 +206,8 @@ export default function App() {
   const requestCount = useRef(0)
   const feedRef = useRef<Feed | null>(null)
   const previousRoute = useRef('reader-feed')
+  // Strict Mode replays mount effects; share the in-flight cookie bootstrap.
+  const publicSessionRef = useRef<Promise<Profile> | null>(null)
 
   const preferences = preferencesByProfile[profileId] || { personalized: true, topics: [], country: '' }
   const saved = savedByProfile[profileId] || []
@@ -343,23 +345,35 @@ export default function App() {
   }, [manualReviews])
   useEffect(() => { saveLiveReviews(liveReviews) }, [liveReviews])
   useEffect(() => {
+    let active = true
     const initializeReader = async () => {
       try {
         if (PUBLIC_DEMO) {
-          const response = await fetch(`${API}/api/session`, { method: 'POST', credentials: API_CREDENTIALS })
-          const body = await response.json()
-          if (!response.ok || body.mode !== 'public_demo' || !body.profile?.id) throw new Error('Public reader session unavailable')
-          setProfiles([body.profile])
-          setProfileId(body.profile.id)
+          if (!publicSessionRef.current) {
+            publicSessionRef.current = (async () => {
+              const response = await fetch(`${API}/api/session`, { method: 'POST', credentials: API_CREDENTIALS })
+              const body = await response.json()
+              if (!response.ok || body.mode !== 'public_demo' || !body.profile?.id) throw new Error('Public reader session unavailable')
+              return body.profile as Profile
+            })()
+          }
+          const profile = await publicSessionRef.current
+          if (!active) return
+          setProfiles([profile])
+          setProfileId(profile.id)
         } else {
           const response = await fetch(`${API}/api/profiles`, { credentials: API_CREDENTIALS })
           if (!response.ok) throw new Error('Profiles unavailable')
-          setProfiles(await response.json())
+          const availableProfiles = await response.json()
+          if (active) setProfiles(availableProfiles)
         }
-      } catch { setError('The NewsRank API is not responding. Start the backend and try again.') }
+      } catch {
+        if (active) setError('The NewsRank API is not responding. Start the backend and try again.')
+      }
     }
     void initializeReader()
     void refreshEvidence()
+    return () => { active = false }
   }, [refreshEvidence])
   useEffect(() => { void loadFeed() }, [loadFeed])
   useEffect(() => { void loadHistory() }, [loadHistory])
@@ -875,7 +889,7 @@ function ModelStudio({ page, setPage, menuOpen, setMenuOpen, onOpenReader, onRef
         <div className="studio-product"><div className="studio-nav-caption">PRODUCT</div><button onClick={onOpenReader}><BookOpen size={16} /><span>Open Reader</span></button></div>
         <div className="rail-note"><span>● Local evidence view</span><p>Evaluation and serving evidence are never invented.</p></div>
       </aside>
-      <div className="studio-main"><header className="studio-topbar"><button className="button icon-control studio-menu-button" aria-label="Open Studio navigation" onClick={() => setMenuOpen(!menuOpen)}><Menu size={19} /></button><div className="studio-crumb"><span>Model Studio</span><ChevronRight size={16} /><strong>{title}</strong></div><span className="prototype-pill">Local</span><button className="button secondary reader-return" onClick={onOpenReader}><BookOpen size={15} /><span>Reader</span><ExternalLink size={14} /></button></header>
+      <div className="studio-main"><header className="studio-topbar"><button className="button icon-control studio-menu-button" aria-label="Open Studio navigation" onClick={() => setMenuOpen(!menuOpen)}><Menu size={19} /></button><div className="studio-crumb"><span>Model Studio</span><ChevronRight size={16} /><strong>{title}</strong></div><span className="prototype-pill">Local</span><button className="button secondary reader-return" aria-label="Reader" onClick={onOpenReader}><BookOpen size={15} /><span>Reader</span><ExternalLink size={14} /></button></header>
         <main className="studio-content" id="studio">
           <div className="studio-page-head"><div><div className="eyebrow">{studioEyebrow(page)}</div><h1 ref={headingRef} tabIndex={-1}>{studioTitle(page)}</h1><p>{studioDescription(page)}</p></div>
             {page === 'overview' && <button className="button secondary" onClick={() => setPage('evaluations')}><BarChart3 size={15} />View evaluations</button>}
