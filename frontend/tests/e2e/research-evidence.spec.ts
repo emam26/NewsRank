@@ -46,7 +46,7 @@ async function openEvaluations(page: Page, report: unknown) {
     }
     await route.fulfill({ json: bodies[path] ?? {} })
   })
-  await page.goto('/')
+  await page.goto('/reader')
   await page.getByRole('banner').locator('button.studio-link').click()
   if (await page.getByRole('button', { name: 'Open Studio navigation' }).isVisible()) {
     await page.getByRole('button', { name: 'Open Studio navigation' }).click()

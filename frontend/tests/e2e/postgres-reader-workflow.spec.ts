@@ -34,7 +34,7 @@ async function readerState(page: import('@playwright/test').Page) {
 }
 
 test('PostgreSQL reader session works on desktop and phone and isolates history', async ({ page, browser }) => {
-  await page.goto('/')
+  await page.goto('/reader')
   const firstStory = page.getByRole('button', { name: /Read preview/ }).first()
   await expect(firstStory).toBeVisible({ timeout: 90_000 })
   const firstProfile = (await readerState(page)).profile.id as string
@@ -60,7 +60,7 @@ test('PostgreSQL reader session works on desktop and phone and isolates history'
   const secondContext = await browser.newContext()
   const secondPage = await secondContext.newPage()
   await secondPage.setViewportSize({ width: 390, height: 844 })
-  await secondPage.goto('/')
+  await secondPage.goto('/reader')
   await expect(secondPage.getByRole('button', { name: /Read preview/ }).first()).toBeVisible({ timeout: 90_000 })
   const secondState = await readerState(secondPage)
   expect(secondState.profile.id).not.toBe(firstProfile)
@@ -86,7 +86,7 @@ test('PostgreSQL Reader save, restore, backup, preferences and library round tri
   })
   const navigation = page.getByRole('navigation', { name: 'Reader navigation' })
   const preferences = page.getByRole('button', { name: 'Reading preferences' })
-  await page.goto('/')
+  await page.goto('/reader')
   const lead = page.getByTestId('story-card').first()
   await expect(lead).toBeVisible({ timeout: 90_000 })
   const id = (await lead.getAttribute('data-article-id'))!
@@ -172,7 +172,7 @@ test('PostgreSQL Reader save, restore, backup, preferences and library round tri
 })
 
 test('PostgreSQL Reader search and every Model Studio page work against the real API', async ({ page }) => {
-  await page.goto('/')
+  await page.goto('/reader')
   await expect(page.getByTestId('story-card').first()).toBeVisible({ timeout: 90_000 })
   const navigation = page.getByRole('navigation', { name: 'Reader navigation' })
   await navigation.getByRole('button', { name: 'Headlines', exact: true }).click()
@@ -218,9 +218,9 @@ test('PostgreSQL Reader search and every Model Studio page work against the real
     await studio.getByRole('button', { name, exact: true }).click()
     await expect(page.getByRole('heading', { name: heading, exact: true })).toBeVisible()
   }
-  await expect(page.getByText('postgresql · schema 5', { exact: true })).toBeVisible()
+  await expect(page.getByText('postgresql · schema 7', { exact: true })).toBeVisible()
   await page.getByRole('button', { name: 'Refresh evidence' }).click()
-  await expect(page.getByText('postgresql · schema 5', { exact: true })).toBeVisible()
+  await expect(page.getByText('postgresql · schema 7', { exact: true })).toBeVisible()
   await page.setViewportSize({ width: 390, height: 844 })
   for (const [name, heading] of pages) {
     await page.getByRole('button', { name: 'Open Studio navigation' }).click()

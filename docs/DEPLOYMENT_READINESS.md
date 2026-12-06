@@ -11,7 +11,7 @@ When `NEWSRANK_ENV=production`, startup requires all of the following:
 - A session secret of at least 32 bytes, `NEWSRANK_COOKIE_SECURE=true`, and exact HTTPS entries in `NEWSRANK_CORS_ORIGINS`.
 - A persistent PostgreSQL database and a stable session secret across API restarts.
 
-Readiness requires every expected migration through schema version 5. PostgreSQL migrations add profile cascades and collection leases. Existing orphaned reader records stop the upgrade with an error and are preserved for review; migration does not silently remove them.
+Readiness requires every expected migration through schema version 7. Version 7 adds password credentials and preserves existing account identities and sessions. Version 6 adds opt-in reader account identities and OAuth sessions; the prior schema-5 smoke and restore records below remain historical evidence, not schema-6 verification. PostgreSQL migrations add profile cascades and collection leases. Existing orphaned reader records stop the upgrade with an error and are preserved for review; migration does not silently remove them.
 
 The API caps request bodies at 64 KiB, public requests at 120/minute per observed client IP, and new sessions at 10/minute per observed IP. Rate-limit state is process-local and uses a fixed window. Behind a reverse proxy, requests can share the proxy address; use an edge rate limit and a correctly trusted client-IP configuration before a public launch. Uvicorn limits concurrent requests to 32. PostgreSQL connections are capped at eight per process. Request JSONL logs omit query strings, cookies, and bodies and rotate at 10 MiB with one previous file retained.
 

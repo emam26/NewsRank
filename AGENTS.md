@@ -18,7 +18,7 @@ Build a small, interview-ready news recommender. The demo feed uses original sam
 - Story preview can show a chronological timeline for titles already marked potentially related on the current bounded response page. It is a discovery aid, not a verified event grouping.
 - LightGBM artifacts use native text serialization plus a manifest; serving verifies the manifest, feature names/version, and SHA-256 before loading. Health reflects actual validation. The learned ranker stays disabled on live publisher headlines; provider order or the deterministic heuristic is used.
 - Offline MIND and demo serving now share title-only text input, but their encoders and IDF scopes differ and feature parity is not qualified. Keep the live learned-ranker gate closed until feature values are validated on the live domain.
-- React + TypeScript client: `frontend/`.
+- React + TypeScript client: `frontend/`. `/` loads the approved V3 marketing landing page (`LandingPage.tsx`, `landing.css`); `/reader` loads the existing Reader/Studio application separately (`ReaderPage.tsx`, `styles.css`). The landing page is public, has no API calls, and must not embed the Reader, internal dashboard, or model evidence. Reader-specific Playwright flows start at `/reader`; production SPA hosting must support direct navigation. Private Admin Studio authorization remains a separate release gate.
 - Local development uses NewsRank frontend `127.0.0.1:5175`, browser-test frontend `127.0.0.1:5176`, and API `127.0.0.1:8001`. The user's Tandem app currently uses port 5174; keep NewsRank separate and align Vite config, Playwright config, API CORS, and README.
 - Shared candidate features live in `src/newsrank/features.py` and are used by offline ranking and serving.
 - The eight-feature MIND research contract and native artifact validation live in `src/newsrank/lightweight_contract.py`. Live feature parity and qualification are not established; keep learned live ranking disabled. `src/newsrank/shadow_diagnostics.py` is an unwired, opt-in diagnostic primitive, not a live evaluation.
@@ -40,6 +40,10 @@ Build a small, interview-ready news recommender. The demo feed uses original sam
 - Keep `.env.example` files out of Git; the local frontend example is intentionally untracked.
 - Prefer small, direct implementations. Add a dependency or abstraction only when it supports a required capability.
 - Follow the supplied reader and Model Studio mockup structure. Keep live source state, story-level reasons, offline evaluation, and serving evidence tied to API responses. GNews descriptions may appear as short subtitles; do not show RSS descriptions or FreeNewsApi article bodies.
+
+## Development coordination
+
+The owner has assigned ChatGPT as lead orchestrator and primary implementer; Codex supports bounded implementation, independent review, local tests, and licensed-data experiments when authorized. Use `dev` as the coordination and integration branch. Read [docs/ENGINEERING_HANDOFF.md](docs/ENGINEERING_HANDOFF.md) for the active task and evidence; update it concisely rather than duplicating project memory. Do not merge into `main` or deploy without owner approval. Never force-push shared branches.
 
 ## Reuse before reading
 

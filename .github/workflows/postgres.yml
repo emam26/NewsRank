@@ -68,7 +68,7 @@ jobs:
       - name: Run public-reader browser workflow
         env:
           VITE_PUBLIC_DEMO_MODE: "true"
-        run: npm run test:e2e -- tests/e2e/public-demo-review.spec.ts
+        run: npm run test:e2e -- tests/e2e/public-demo-review.spec.ts tests/e2e/auth.spec.ts
         working-directory: frontend
 
   container-browser:

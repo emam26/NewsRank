@@ -37,6 +37,8 @@ from .news_source import (
 )
 from .related import related_coverage
 from .public_sessions import issue_session, verify_session
+from .account_schema import ACCOUNT_SCHEMA, PASSWORD_SCHEMA
+from . import account_auth
 from . import collect_headlines, storage
 from .collect_headlines import CATEGORIES as COLLECTION_CATEGORIES, read_cache as read_collected_headlines
 from .postgres_migrations import SCHEMA_VERSION as EXPECTED_SCHEMA_VERSION, migrate_postgresql
@@ -159,6 +161,7 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="NewsRank API", version="0.1.0", lifespan=lifespan)
+app.include_router(account_auth.router)
 configured_origins = {origin.strip() for origin in os.getenv("NEWSRANK_CORS_ORIGINS", "").split(",") if origin.strip()}
 cors_origins = configured_origins if PRODUCTION_MODE else {"http://localhost:5175", "http://127.0.0.1:5175", *configured_origins}
 app.add_middleware(CORSMiddleware, allow_origins=sorted(cors_origins), allow_credentials=True,
@@ -167,6 +170,10 @@ app.add_middleware(CORSMiddleware, allow_origins=sorted(cors_origins), allow_cre
 
 def validate_runtime_config() -> None:
     collection_interval_seconds()
+    if account_auth.enabled():
+        account_auth.configuration()
+    if account_auth.password_enabled():
+        account_auth.password_configuration()
     if "*" in configured_origins:
         raise RuntimeError("NEWSRANK_CORS_ORIGINS cannot contain a wildcard")
     if PUBLIC_DEMO_MODE:
@@ -202,6 +209,10 @@ def current_public_session(request: Request) -> dict | None:
     with connect() as db:
         row = db.execute("SELECT expires_at FROM public_sessions WHERE session_hash=? AND profile_id=?",
                          (session_hash, profile_id)).fetchone()
+        if not row and account_auth.accounts_enabled():
+            profile_id = f"account-{session['profile_id']}"
+            row = db.execute("SELECT expires_at FROM oauth_sessions WHERE session_hash=? AND profile_id=?",
+                             (session_hash, profile_id)).fetchone()
     expires_at = datetime.fromtimestamp(session["expires_at"], timezone.utc).isoformat()
     if not row or row["expires_at"] != expires_at:
         return None
@@ -220,6 +231,8 @@ def authorize_profile(request: Request, requested_profile_id: str) -> None:
 
 @app.middleware("http")
 async def enforce_request_bounds(request: Request, call_next):
+    if (PRODUCTION_MODE or account_auth.accounts_enabled()) and request.url.path.rstrip("/") in account_auth.PRIVATE_ENDPOINTS:
+        return JSONResponse({"detail": "Not found"}, status_code=404, headers={"Cache-Control": "no-store"})
     if PUBLIC_DEMO_MODE and request.url.path.startswith("/api/"):
         retry_after = _rate_limit_retry_after(("public", _client_key(request)), PUBLIC_REQUESTS_PER_MINUTE)
         if retry_after is not None:
@@ -545,6 +558,16 @@ def _apply_sqlite_migrations(db) -> int:
         db.execute("CREATE TABLE IF NOT EXISTS collection_leases (name TEXT PRIMARY KEY, owner TEXT NOT NULL, expires_at TEXT NOT NULL)")
         db.execute("INSERT INTO schema_migrations(version, applied_at) VALUES (5, ?)", (datetime.now(timezone.utc).isoformat(),))
         current = 5
+    if current < 6:
+        for statement in ACCOUNT_SCHEMA:
+            db.execute(statement)
+        db.execute("INSERT INTO schema_migrations(version, applied_at) VALUES (6, ?)", (datetime.now(timezone.utc).isoformat(),))
+        current = 6
+    if current < 7:
+        for statement in PASSWORD_SCHEMA:
+            db.execute(statement)
+        db.execute("INSERT INTO schema_migrations(version, applied_at) VALUES (7, ?)", (datetime.now(timezone.utc).isoformat(),))
+        current = 7
     return current
 
 
@@ -555,6 +578,8 @@ def initialize_db() -> None:
             migrate_postgresql(db)
         else:
             _apply_sqlite_migrations(db)
+        if not PUBLIC_DEMO_MODE and db.execute("SELECT 1 FROM oauth_accounts LIMIT 1").fetchone():
+            raise RuntimeError("Use public-reader isolation for a database containing authenticated accounts")
         profiles = [
             ("technology", "Technology reader", "Starts with technology headlines; story interactions shape the feed"),
             ("sports", "Sports reader", "Starts with sports headlines; story interactions shape the feed"),
@@ -583,6 +608,8 @@ def _delete_profile_data(db, profile_id: str) -> int:
 
 
 def _expire_public_sessions(db, now: str) -> None:
+    db.execute("DELETE FROM oauth_sessions WHERE expires_at<=?", (now,))
+    db.execute("DELETE FROM oauth_flows WHERE expires_at<=?", (now,))
     expired = db.execute("SELECT session_hash, profile_id FROM public_sessions WHERE expires_at<=?", (now,)).fetchall()
     for session in expired:
         _delete_profile_data(db, session["profile_id"])
@@ -666,6 +693,8 @@ class ExposureRequest(BaseModel):
 
 @app.get("/api/health")
 def health():
+    if PRODUCTION_MODE or account_auth.accounts_enabled():
+        return {"status": "ok"}
     model = get_ranker_status()
     return {
         "status": "ok",
@@ -725,10 +754,14 @@ def create_public_session(request: Request, response: Response):
     except RuntimeError as error:
         raise HTTPException(status_code=503, detail="Public demo session configuration is unavailable") from error
     current = current_public_session(request)
+    privacy = {"private_studio": True} if PRODUCTION_MODE or account_auth.accounts_enabled() else {}
     if current:
-        return {"mode": "public_demo", "profile": {"id": current["profile_id"], "name": "Private demo reader",
-                "description": "This browser session has an isolated local demo history"},
-                "expires_at": current["expires_at"]}
+        response.headers["Cache-Control"] = "private, no-store"
+        with connect() as db:
+            profile = db.execute("SELECT id, name, description FROM profiles WHERE id=?", (current["profile_id"],)).fetchone()
+        if profile is None:
+            raise HTTPException(status_code=401, detail="Reader session is no longer available")
+        return {"mode": "public_demo", "profile": dict(profile), "expires_at": current["expires_at"], **privacy}
 
     retry_after = _rate_limit_retry_after(("session", _client_key(request)), SESSION_CREATIONS_PER_MINUTE)
     if retry_after is not None:
@@ -751,7 +784,7 @@ def create_public_session(request: Request, response: Response):
                         httponly=True, secure=COOKIE_SECURE, samesite=COOKIE_SAMESITE, path="/api")
     response.headers["Cache-Control"] = "private, no-store"
     return {"mode": "public_demo", "profile": {"id": profile_id, "name": "Private demo reader",
-            "description": "This browser session has an isolated local demo history"}, "expires_at": session["expires_at"]}
+            "description": "This browser session has an isolated local demo history"}, "expires_at": session["expires_at"], **privacy}
 
 
 @app.get("/api/profiles")

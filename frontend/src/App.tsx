@@ -152,6 +152,7 @@ function attachImpression(feed: Feed): Feed {
 
 export default function App() {
   const [profiles, setProfiles] = useState<Profile[]>([])
+  const [studioRestricted, setStudioRestricted] = useState(PUBLIC_DEMO)
   const [profileId, setProfileId] = useState(PUBLIC_DEMO ? '' : 'technology')
   const [tab, setTab] = useState<ReaderTab>('for-you')
   const [readerPage, setReaderPage] = useState<ReaderPage>('feed')
@@ -206,6 +207,8 @@ export default function App() {
   const requestCount = useRef(0)
   const feedRef = useRef<Feed | null>(null)
   const previousRoute = useRef('reader-feed')
+  // Strict Mode replays mount effects; share the in-flight cookie bootstrap.
+  const publicSessionRef = useRef<Promise<{ profile: Profile; privateStudio: boolean }> | null>(null)
 
   const preferences = preferencesByProfile[profileId] || { personalized: true, topics: [], country: '' }
   const saved = savedByProfile[profileId] || []
@@ -343,23 +346,37 @@ export default function App() {
   }, [manualReviews])
   useEffect(() => { saveLiveReviews(liveReviews) }, [liveReviews])
   useEffect(() => {
+    let active = true
     const initializeReader = async () => {
       try {
         if (PUBLIC_DEMO) {
-          const response = await fetch(`${API}/api/session`, { method: 'POST', credentials: API_CREDENTIALS })
-          const body = await response.json()
-          if (!response.ok || body.mode !== 'public_demo' || !body.profile?.id) throw new Error('Public reader session unavailable')
-          setProfiles([body.profile])
-          setProfileId(body.profile.id)
+          if (!publicSessionRef.current) {
+            publicSessionRef.current = (async () => {
+              const response = await fetch(`${API}/api/session`, { method: 'POST', credentials: API_CREDENTIALS })
+              const body = await response.json()
+              if (!response.ok || body.mode !== 'public_demo' || !body.profile?.id) throw new Error('Public reader session unavailable')
+              return { profile: body.profile as Profile, privateStudio: body.private_studio === true }
+            })()
+          }
+          const { profile, privateStudio } = await publicSessionRef.current
+          if (!active) return
+          setStudioRestricted(privateStudio)
+          setProfiles([profile])
+          setProfileId(profile.id)
+          if (!privateStudio) void refreshEvidence()
         } else {
           const response = await fetch(`${API}/api/profiles`, { credentials: API_CREDENTIALS })
           if (!response.ok) throw new Error('Profiles unavailable')
-          setProfiles(await response.json())
+          const availableProfiles = await response.json()
+          if (active) setProfiles(availableProfiles)
         }
-      } catch { setError('The NewsRank API is not responding. Start the backend and try again.') }
+      } catch {
+        if (active) setError('The NewsRank API is not responding. Start the backend and try again.')
+      }
     }
     void initializeReader()
-    void refreshEvidence()
+    if (!PUBLIC_DEMO) void refreshEvidence()
+    return () => { active = false }
   }, [refreshEvidence])
   useEffect(() => { void loadFeed() }, [loadFeed])
   useEffect(() => { void loadHistory() }, [loadHistory])
@@ -500,7 +517,7 @@ export default function App() {
   }
 
   function captureSearchForReview() {
-    if (!searchResults || !searchResultsQuery || !searchResults.articles.length) return
+    if (studioRestricted || !searchResults || !searchResultsQuery || !searchResults.articles.length) return
     const review = createSearchReview(searchResultsQuery, searchResults)
     setManualReviews((current) => [review, ...current].slice(0, MAX_MANUAL_REVIEWS))
     setStudioPage('evaluations')
@@ -535,7 +552,7 @@ export default function App() {
     }
   }
 
-  if (workspace === 'studio') return <ModelStudio
+  if (!studioRestricted && workspace === 'studio') return <ModelStudio
     page={studioPage} setPage={(page) => { setStudioPage(page); setStudioMenuOpen(false) }} menuOpen={studioMenuOpen}
     setMenuOpen={setStudioMenuOpen} onOpenReader={() => setWorkspace('reader')} onRefresh={() => { void refreshEvidence() }}
     onRefreshFeed={() => { void loadFeed({ forceRefresh: true }); void refreshEvidence() }} refreshing={refreshing} headingRef={headingRef}
@@ -547,16 +564,16 @@ export default function App() {
 
   const pageTitle = readerPage === 'preferences' ? 'Reading preferences' : readerPage === 'search' ? 'Search news.' : readerPage === 'library' ? 'My library' : tab === 'headlines' ? 'Explore the headlines.' : 'Good reading starts here.'
   return <div className="reader-app">
-    <PrototypeNote>LOCAL DEMO · Live headlines · Learned ranker not deployed</PrototypeNote>
+    {!studioRestricted && <PrototypeNote>LOCAL DEMO · Live headlines · Learned ranker not deployed</PrototypeNote>}
     <ReaderHeader tab={tab} setTab={(next) => { setTab(next); setRoute('feed') }} page={readerPage} setRoute={(next) => { setRoute(next); if (next === 'search' && !searchResults) setSearchError('') }}
-      openStudio={() => setWorkspace('studio')} />
+      openStudio={studioRestricted ? undefined : () => setWorkspace('studio')} accountMode={studioRestricted && !!profileId} signedIn={profileId.startsWith('account-')} />
 
     {readerPage === 'preferences' ? <PreferencesPage
       headingRef={headingRef} profile={profile} profileId={profileId} setProfileId={setProfileId} profiles={profiles}
       preferences={preferences} updatePreferences={updatePreferences} setCategory={setCategory}
       historyCount={profile?.history_count || 0} savedCount={saved.length} hiddenCount={hidden.length}
       onClearHistory={() => void clearHistory()} onRestoreHidden={restoreHidden} onClearSaved={clearSaved}
-      onBack={() => setRoute('feed')} notice={notice} openStudio={() => setWorkspace('studio')}
+      onBack={() => setRoute('feed')} notice={notice} openStudio={studioRestricted ? undefined : () => setWorkspace('studio')}
       onExportLocalData={exportLocalReaderData} onImportLocalData={(file, mode) => void importLocalReaderData(file, mode)}
     /> : <>
       <main className="reader-main" id="main-content">
@@ -611,7 +628,7 @@ export default function App() {
                 <button className="button secondary" onClick={() => toggleSavedSearch({ query: searchResultsQuery, country: searchResults.country || '', timespan: searchResults.timespan === '7d' ? '7d' : '24h' })}>
                   <Bookmark size={15} />{savedSearches.some((item) => item.query.toLowerCase() === searchResultsQuery.trim().toLowerCase() && item.country === (searchResults.country || '') && item.timespan === (searchResults.timespan === '7d' ? '7d' : '24h')) ? 'Saved search' : 'Save search'}
                 </button>
-                {searchResults.articles.length > 0 && <button className="button secondary" onClick={captureSearchForReview}><FlaskConical size={15} />Review results</button>}
+                {!studioRestricted && searchResults.articles.length > 0 && <button className="button secondary" onClick={captureSearchForReview}><FlaskConical size={15} />Review results</button>}
               </div></div>
             {searchResults.source_message && <p className="search-source-message">{searchResults.source_message}</p>}
             {searchResults.articles.length ? <div className="search-results story-list">{searchResults.articles.map((story) => <StoryRow key={story.id} story={story} relatedStories={searchResults.articles} onOpenRelated={(related) => void openStory(related, related.impression_id || searchResults.impression_id)} saved={saved.some((item) => item.id === story.id)} onOpen={() => void openStory(story, story.impression_id || searchResults.impression_id)} onSave={() => toggleSaved(story, story.impression_id || searchResults.impression_id)} profileId={profileId} impressionId={story.impression_id || searchResults.impression_id} onExposure={recordExposure} />)}</div>
@@ -627,7 +644,7 @@ export default function App() {
           onOpen={(story, impressionId) => void openStory(story, impressionId)} onSave={(story) => toggleSaved(story)} setRoute={setRoute}
         />}
       </main>
-      <ReaderFooter openStudio={() => setWorkspace('studio')} />
+      <ReaderFooter openStudio={studioRestricted ? undefined : () => setWorkspace('studio')} />
     </>}
 
     {selected && <dialog ref={dialogRef} className="story-dialog" aria-labelledby="story-dialog-title"
@@ -657,9 +674,9 @@ export default function App() {
 
 function PrototypeNote({ children }: { children: string }) { return <div className="prototype-note">{children}</div> }
 
-function ReaderHeader({ tab, setTab, page, setRoute, openStudio }: {
+function ReaderHeader({ tab, setTab, page, setRoute, openStudio, accountMode, signedIn }: {
   tab: ReaderTab; setTab: (tab: ReaderTab) => void; page: ReaderPage; setRoute: (page: ReaderPage) => void
-  openStudio: () => void
+  openStudio?: () => void; accountMode: boolean; signedIn: boolean
 }) {
   return <header className="reader-header"><div className="reader-header-inner">
     <a className="brand" href="#top" onClick={(event) => { event.preventDefault(); setRoute('feed') }}><span className="brand-mark">N</span><span>NewsRank<span className="brand-period">.</span></span></a>
@@ -670,7 +687,8 @@ function ReaderHeader({ tab, setTab, page, setRoute, openStudio }: {
       <button className={page === 'library' ? 'active' : ''} aria-current={page === 'library' ? 'page' : undefined} onClick={() => setRoute('library')}>My library</button>
     </nav>
     <div className="reader-actions"><button className="button icon-control" aria-label="Reading preferences" title="Reading preferences" onClick={() => setRoute('preferences')}><SlidersHorizontal size={17} /></button>
-      <button className="button secondary studio-link" onClick={openStudio}><FlaskConical size={16} /><span>Model Studio</span><ExternalLink size={14} /></button>
+      {openStudio && <button className="button secondary studio-link" onClick={openStudio}><FlaskConical size={16} /><span>Model Studio</span><ExternalLink size={14} /></button>}
+      {accountMode && (signedIn ? <form method="post" action={API.replace(/\/$/, '') + '/api/auth/logout'}><button type="submit" className="button secondary">Log out</button></form> : <a className="button secondary" href="/login">Log in</a>)}
     </div>
   </div></header>
 }
@@ -809,18 +827,18 @@ function LibraryPage({ headingRef, libraryTab, setLibraryTab, saved, history, hi
 function PreferencesPage({ headingRef, profile, profileId, setProfileId, profiles, preferences, updatePreferences, setCategory, historyCount, savedCount, hiddenCount, onClearHistory, onRestoreHidden, onClearSaved, onBack, notice, openStudio, onExportLocalData, onImportLocalData }: {
   headingRef: RefObject<HTMLHeadingElement>; profile?: Profile; profileId: string; setProfileId: (id: string) => void; profiles: Profile[]
   preferences: Preferences; updatePreferences: (patch: Partial<Preferences>) => void; setCategory: (category: Category) => void
-  historyCount: number; savedCount: number; hiddenCount: number; onClearHistory: () => void; onRestoreHidden: () => void; onClearSaved: () => void; onBack: () => void; notice: string; openStudio: () => void
+  historyCount: number; savedCount: number; hiddenCount: number; onClearHistory: () => void; onRestoreHidden: () => void; onClearSaved: () => void; onBack: () => void; notice: string; openStudio?: () => void
   onExportLocalData: () => void; onImportLocalData: (file: File, mode: 'merge' | 'replace') => void
 }) {
   const importRef = useRef<HTMLInputElement>(null)
   const [importMode, setImportMode] = useState<'merge' | 'replace'>('merge')
   return <main className="preferences-page">
     <section className="page-heading"><div className="eyebrow">YOUR ACCOUNT</div><h1 ref={headingRef} tabIndex={-1}>Reading preferences</h1><p>Choose how NewsRank personalizes your experience.</p></section>
-    <div className="notice-box preferences-notice"><Info size={17} /><span><strong>Local demo controls.</strong> Profile settings and saved stories stay in this browser. Interaction history is stored in local SQLite and is not tied to an authenticated account.</span></div>
+    <div className="notice-box preferences-notice"><Info size={17} /><span>{profileId.startsWith('account-') ? <><strong>Your account.</strong> Interaction history is tied to your signed-in reader identity. Saved stories and preferences remain in this browser.</> : <><strong>Local demo controls.</strong> Profile settings and saved stories stay in this browser. Guest interaction history is not tied to an authenticated account.</>}</span></div>
     <div className="preferences-grid"><section className="preferences-card"><h2>Personalization <SlidersHorizontal size={17} /></h2>
       <div className="preference-row"><div><strong>Personalized ordering</strong><p>Use local interaction history for For You ordering. Live headlines without matching history keep provider order.</p></div><button role="switch" aria-checked={preferences.personalized} className={`switch ${preferences.personalized ? 'on' : ''}`} onClick={() => updatePreferences({ personalized: !preferences.personalized })}><span /></button></div>
       <div className="preference-row"><div><strong>Topic spread</strong><p>For You only. Headlines keep their provider order; this changes no model features or scores.</p></div><select aria-label="Topic spread" value={preferences.diversity || 'focused'} onChange={(event) => updatePreferences({ diversity: event.target.value as Preferences['diversity'] })}><option value="focused">Focused</option><option value="balanced">Balanced</option><option value="broad">Broaden topics</option></select></div>
-      <div className="preference-row"><div><strong>Reader profile</strong><p>Switch between seeded demonstration profiles.</p></div><select value={profileId} onChange={(event) => setProfileId(event.target.value)}>{profiles.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select></div>
+      <div className="preference-row"><div><strong>Reader profile</strong><p>{profileId.startsWith('account-') ? 'Your signed-in reader profile.' : 'Choose your available reader profile.'}</p></div><select value={profileId} onChange={(event) => setProfileId(event.target.value)}>{profiles.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select></div>
       <div className="topic-preferences"><strong>Topic preferences</strong><p>For You gives selected and followed topics a small local ranking boost. This explicit preference is separate from model training and offline MIND results.</p><div className="topic-chips">{categories.slice(1).map((topic) => <button key={topic} className={preferences.topics.includes(topic) ? 'selected' : ''} aria-pressed={preferences.topics.includes(topic)} onClick={() => { const topics = preferences.topics.includes(topic) ? preferences.topics.filter((item) => item !== topic) : [...preferences.topics, topic]; updatePreferences({ topics }) }}>{capitalize(topic)}</button>)}</div></div>
       <p className="profile-description">Current profile: {profile?.description || 'Demo profile'}.</p>
     </section><section className="preferences-card"><h2>Privacy & local activity <ShieldCheck size={18} /></h2>
@@ -831,7 +849,7 @@ function PreferencesPage({ headingRef, profile, profileId, setProfileId, profile
       <div className="activity-row"><div><strong>Hidden stories</strong><p>{hiddenCount} hidden in this browser for this profile.</p></div><button className="button secondary" onClick={onRestoreHidden} disabled={!hiddenCount}>Restore</button></div>
       <div className="activity-row"><div><strong>Saved stories</strong><p>{savedCount} saved in this browser.</p></div><button className="button secondary" onClick={onClearSaved} disabled={!savedCount}>Clear saved</button></div>
       {notice && <div className="notice-box" role="status">{notice}</div>}
-      <p className="local-footnote">Saved stories and preferences use browser storage. This demo profile is local and has no sign-in.</p>
+      <p className="local-footnote">Saved stories and preferences use browser storage. {profileId.startsWith('account-') ? 'Cross-device sync is not available yet.' : 'Guest history is separate from signed-in accounts.'}</p>
     </section></div>
     <section className="preferences-card portability-card"><h2>Backup this browser’s Reader data <Database size={17} /></h2><p>Export or import saved stories, hidden IDs, preferences, followed topics, and saved searches for the selected profile. Server interaction history and credentials are excluded.</p>
       <div className="portability-actions"><button className="button secondary" onClick={onExportLocalData}>Export JSON</button><label>Import mode<select aria-label="Import mode" value={importMode} onChange={(event) => setImportMode(event.target.value as 'merge' | 'replace')}><option value="merge">Merge</option><option value="replace">Replace</option></select></label><button className="button secondary" onClick={() => importRef.current?.click()}>Choose JSON file</button><input ref={importRef} className="sr-only" type="file" accept="application/json,.json" aria-label="Choose Reader data export" onChange={(event) => { const file = event.target.files?.[0]; if (file) onImportLocalData(file, importMode); event.target.value = '' }} /></div>
@@ -875,7 +893,7 @@ function ModelStudio({ page, setPage, menuOpen, setMenuOpen, onOpenReader, onRef
         <div className="studio-product"><div className="studio-nav-caption">PRODUCT</div><button onClick={onOpenReader}><BookOpen size={16} /><span>Open Reader</span></button></div>
         <div className="rail-note"><span>● Local evidence view</span><p>Evaluation and serving evidence are never invented.</p></div>
       </aside>
-      <div className="studio-main"><header className="studio-topbar"><button className="button icon-control studio-menu-button" aria-label="Open Studio navigation" onClick={() => setMenuOpen(!menuOpen)}><Menu size={19} /></button><div className="studio-crumb"><span>Model Studio</span><ChevronRight size={16} /><strong>{title}</strong></div><span className="prototype-pill">Local</span><button className="button secondary reader-return" onClick={onOpenReader}><BookOpen size={15} /><span>Reader</span><ExternalLink size={14} /></button></header>
+      <div className="studio-main"><header className="studio-topbar"><button className="button icon-control studio-menu-button" aria-label="Open Studio navigation" onClick={() => setMenuOpen(!menuOpen)}><Menu size={19} /></button><div className="studio-crumb"><span>Model Studio</span><ChevronRight size={16} /><strong>{title}</strong></div><span className="prototype-pill">Local</span><button className="button secondary reader-return" aria-label="Reader" onClick={onOpenReader}><BookOpen size={15} /><span>Reader</span><ExternalLink size={14} /></button></header>
         <main className="studio-content" id="studio">
           <div className="studio-page-head"><div><div className="eyebrow">{studioEyebrow(page)}</div><h1 ref={headingRef} tabIndex={-1}>{studioTitle(page)}</h1><p>{studioDescription(page)}</p></div>
             {page === 'overview' && <button className="button secondary" onClick={() => setPage('evaluations')}><BarChart3 size={15} />View evaluations</button>}

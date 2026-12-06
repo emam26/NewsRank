@@ -66,7 +66,7 @@ npm install
 npm run dev
 ```
 
-Open NewsRank at `http://127.0.0.1:5175`. Its Vite server uses this fixed port and exits with an error if the port is already occupied, instead of silently switching to another project's port. NewsRank's API uses `http://127.0.0.1:8001`, separate from the other local projects; `/docs` lists the API endpoints. Local SQLite interactions and request logs are written beneath `data/` and are git-ignored.
+Open the public NewsRank landing page at `http://127.0.0.1:5175`; select **Open Reader** or visit `http://127.0.0.1:5175/reader` directly. The landing page uses the approved V3 editorial design, loads no API or reader data, and contains no embedded Reader or Model Studio. The Reader continues to use its existing UI and styles. Static hosting must route `/reader` to the Vite SPA entry. Admin Studio authorization and public API separation remain release gates; the current local application is not approved for public exposure. Its Vite server uses this fixed port and exits with an error if the port is already occupied, instead of silently switching to another project's port. NewsRank's API uses `http://127.0.0.1:8001`, separate from the other local projects; `/docs` lists the API endpoints. Local SQLite interactions and request logs are written beneath `data/` and are git-ignored.
 
 ## Two-minute demo walkthrough
 
