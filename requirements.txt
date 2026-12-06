@@ -7,3 +7,5 @@ pyarrow>=17,<25
 scikit-learn>=1.5,<2
 lightgbm>=4.5,<5
 pytest>=8,<9
+google-auth>=2.40,<3
+requests>=2.32,<3

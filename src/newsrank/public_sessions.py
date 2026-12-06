@@ -33,14 +33,16 @@ def _decode(value: str) -> bytes:
     return decoded
 
 
-def issue_session(secret: bytes, *, ttl_seconds: int, now: int | None = None) -> str:
+def issue_session(secret: bytes, *, ttl_seconds: int, now: int | None = None, profile_id: str | None = None) -> str:
     key = _secret(secret)
     if type(ttl_seconds) is not int or ttl_seconds <= 0:
         raise ValueError("Session lifetime must be positive")
     issued = int(time.time()) if now is None else now
     if type(issued) is not int or issued < 0:
         raise ValueError("Invalid session time")
-    payload = {"session_id": secrets.token_hex(16), "profile_id": secrets.token_hex(16),
+    if profile_id is not None and not _ID.fullmatch(profile_id):
+        raise ValueError("Invalid session profile")
+    payload = {"session_id": secrets.token_hex(16), "profile_id": profile_id or secrets.token_hex(16),
                "expires_at": issued + ttl_seconds}
     encoded = _encode(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("ascii"))
     signature = _encode(hmac.digest(key, encoded.encode("ascii"), hashlib.sha256))

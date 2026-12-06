@@ -9,4 +9,4 @@ RUN pip install --no-cache-dir -r requirements-serving.txt && \
 COPY src ./src
 USER newsrank
 EXPOSE 8001
-CMD ["uvicorn", "newsrank.api:app", "--host", "0.0.0.0", "--port", "8001", "--limit-concurrency", "32"]
+CMD ["uvicorn", "newsrank.api:app", "--host", "0.0.0.0", "--port", "8001", "--limit-concurrency", "32", "--no-access-log"]

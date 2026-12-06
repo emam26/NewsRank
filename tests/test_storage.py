@@ -77,7 +77,7 @@ def test_real_postgres_migration_and_persistence(postgres_schema):
     config, schema = postgres_schema
     with open_database(config) as db:
         db.execute(f'SET LOCAL search_path TO "{schema}"')
-        assert migrate_postgresql(db) == 5
+        assert migrate_postgresql(db) == 6
         db.execute("INSERT INTO profiles VALUES (?, ?, ?)", ("synthetic", "Reader", "Test only"))
         db.execute("INSERT INTO clicks(profile_id, article_id, clicked_at) VALUES (?, ?, ?)",
                    ("synthetic", "story", "2026-12-04T00:00:00+00:00"))
@@ -87,12 +87,12 @@ def test_real_postgres_migration_and_persistence(postgres_schema):
     with pytest.raises(RuntimeError, match="rollback"):
         with open_database(config) as db:
             db.execute(f'SET LOCAL search_path TO "{schema}"')
-            assert migrate_postgresql(db) == 5
+            assert migrate_postgresql(db) == 6
             db.execute("INSERT INTO profiles VALUES (?, ?, ?)", ("discard", "Reader", "Rollback"))
             raise RuntimeError("rollback")
     with open_database(config) as db:
         db.execute(f'SET LOCAL search_path TO "{schema}"')
-        assert [row[0] for row in db.execute("SELECT version FROM schema_migrations ORDER BY version")] == [1, 2, 3, 4, 5]
+        assert [row[0] for row in db.execute("SELECT version FROM schema_migrations ORDER BY version")] == [1, 2, 3, 4, 5, 6]
         assert db.execute("SELECT COUNT(*) FROM profiles").fetchone()[0] == 1
         assert db.execute("SELECT COUNT(*) FROM clicks").fetchone()[0] == 1
         assert db.execute("SELECT COUNT(*) FROM public_sessions").fetchone()[0] == 0
@@ -136,7 +136,7 @@ def test_real_postgres_v2_upgrade_backfills_event_registry(postgres_schema):
                    ("migration-feedback", "migration-impression", "synthetic", "migration-story", "save", "2026-12-04T00:00:00+00:00"))
     with open_database(config) as db:
         db.execute(f'SET LOCAL search_path TO "{schema}"')
-        assert migrate_postgresql(db) == 5
+        assert migrate_postgresql(db) == 6
         rows = db.execute("SELECT event_id, event_kind FROM event_id_registry ORDER BY event_id").fetchall()
         assert [tuple(row) for row in rows] == [
             ("migration-feedback", "feedback"), ("migration-interaction", "interaction")
