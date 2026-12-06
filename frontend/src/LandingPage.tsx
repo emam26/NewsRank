@@ -41,7 +41,7 @@ function Header({ activeSection }: { activeSection: string }) {
   const [menuOpen, setMenuOpen] = useState(false)
   const menuButton = useRef<HTMLButtonElement>(null)
   useEffect(() => {
-    const wide = window.matchMedia('(min-width:701px)')
+    const wide = window.matchMedia('(min-width:901px)')
     const closeOnResize = (event: MediaQueryListEvent) => { if (event.matches) setMenuOpen(false) }
     const closeOnEscape = (event: globalThis.KeyboardEvent) => {
       if (event.key === 'Escape' && menuOpen) {
@@ -68,11 +68,13 @@ function Header({ activeSection }: { activeSection: string }) {
     <a href="#features" aria-current={activeSection === "features" ? "location" : undefined} onClick={() => setMenuOpen(false)}>Features</a>
     <a href="#experience" aria-current={activeSection === "experience" ? "location" : undefined} onClick={() => setMenuOpen(false)}>Your experience</a>
     <a href="#how-it-works" aria-current={activeSection === "how-it-works" ? "location" : undefined} onClick={() => setMenuOpen(false)}>How it works</a>
+    <a className="mobile-reader-link" href="/reader">Open Reader</a>
     </nav>
-    <a className="button primary" href="/reader">Open Reader <svg aria-hidden="true">
-    <use href="#i-arrow"/>
-    </svg>
-    </a>
+    <div className="nav-account">
+      <a className="nav-reader" href="/reader">Open Reader <svg aria-hidden="true"><use href="#i-arrow"/></svg></a>
+      <a className="button secondary nav-login" href="/login">Log in</a>
+      <a className="button primary nav-signup" href="/signup">Sign up</a>
+    </div>
     <button type="button" className="menu-toggle" ref={menuButton} aria-label={menuOpen ? "Close navigation" : "Open navigation"} aria-controls="site-nav" aria-expanded={menuOpen} onClick={() => setMenuOpen(open => !open)}>
     <svg aria-hidden="true">
     <use href={menuOpen ? "#i-x" : "#i-menu"} />
