@@ -1,3 +1,6 @@
+
+> Standard email/password authentication is independent of Google. See [ACCOUNT_AUTH.md](ACCOUNT_AUTH.md) for the primary account setup. Google OAuth is optional.
+
 # Google OAuth — reader accounts (opt-in)
 
 The homepage keeps guest access and has Log in / Sign up routes. Both use the same Google OpenID Connect authorization-code flow: first sign-in creates a reader account and later sign-ins restore its server-side history. It stores a hashed stable Google subject, not email addresses, passwords, Google access tokens or refresh tokens. No Google API access beyond identity is requested. Reader preferences, saved articles and saved searches still live in browser storage; cross-device sync and guest-history merging are not implemented.

@@ -291,7 +291,11 @@ def _password_hash(password: str, salt: str) -> str:
     if not _PASSWORD_SLOTS.acquire(blocking=False):
         raise HTTPException(status_code=503, detail="Sign-in is busy. Please try again.")
     try:
-        return hashlib.scrypt(password.encode("utf-8"), salt=bytes.fromhex(salt),
+        try:
+            encoded = password.encode("utf-8")
+        except UnicodeEncodeError:
+            raise HTTPException(status_code=400, detail="Invalid password characters") from None
+        return hashlib.scrypt(encoded, salt=bytes.fromhex(salt),
                               n=2**15, r=8, p=3, dklen=32, maxmem=64*1024*1024).hex()
     finally:
         _PASSWORD_SLOTS.release()
