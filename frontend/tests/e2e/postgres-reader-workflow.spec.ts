@@ -218,9 +218,9 @@ test('PostgreSQL Reader search and every Model Studio page work against the real
     await studio.getByRole('button', { name, exact: true }).click()
     await expect(page.getByRole('heading', { name: heading, exact: true })).toBeVisible()
   }
-  await expect(page.getByText('postgresql · schema 5', { exact: true })).toBeVisible()
+  await expect(page.getByText('postgresql · schema 6', { exact: true })).toBeVisible()
   await page.getByRole('button', { name: 'Refresh evidence' }).click()
-  await expect(page.getByText('postgresql · schema 5', { exact: true })).toBeVisible()
+  await expect(page.getByText('postgresql · schema 6', { exact: true })).toBeVisible()
   await page.setViewportSize({ width: 390, height: 844 })
   for (const [name, heading] of pages) {
     await page.getByRole('button', { name: 'Open Studio navigation' }).click()
