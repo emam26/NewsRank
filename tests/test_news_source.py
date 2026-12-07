@@ -272,3 +272,41 @@ def test_freenews_country_code_is_sent_as_filter(monkeypatch):
     assert news_source._request_freenews("general", "BD") == []
     assert calls[0][0] == "/v1/news"
     assert calls[0][1]["country"] == "BD"
+
+
+def test_image_metadata_url_validation():
+    assert news_source._safe_image_url("https://publisher.example/photo.jpg?width=600&fit=crop") == "https://publisher.example/photo.jpg?width=600&fit=crop"
+    assert news_source._safe_image_url("//cdn.publisher.example/photo.jpg") == "https://cdn.publisher.example/photo.jpg"
+    for bad in (None, {}, "http://publisher.example/image.jpg", "javascript:alert(1)", "https://[broken", "https://user:pass@publisher.example/image.jpg", "https://publisher.example:invalid/image.jpg", "https://publisher.example/bad image.jpg", "https://publisher.example/line\nbreak.jpg"):
+        assert news_source._safe_image_url(bad) == ""
+
+
+def test_deduplication_retains_thumbnail_without_changing_first_article():
+    first = {"url": "https://publisher.example/story?utm_source=first", "title": "First headline",
+             "provider_name": "GDELT", "image_url": ""}
+    duplicate = {"url": "https://publisher.example/story", "title": "Duplicate headline",
+                 "provider_name": "RSS", "image_url": "//cdn.publisher.example/photo.jpg"}
+    other = {"url": "https://publisher.example/other", "title": "Other headline", "image_url": ""}
+    merged = news_source._merge_articles([first, other], [duplicate])
+    assert len(merged) == 2
+    assert merged[0]["image_url"] == "https://cdn.publisher.example/photo.jpg"
+    assert merged[0]["title"] == first["title"]
+    assert merged[0]["provider_name"] == first["provider_name"]
+    assert merged[0]["url"] == first["url"]
+    assert merged[0]["provider_rank"] == 0
+    assert merged[1]["provider_rank"] == 1
+    assert merged[1]["image_url"] == ""
+    assert first["image_url"] == ""
+    # Do not replace an existing usable publisher image.
+    first_image = {**first, "image_url": "https://publisher.example/original.jpg"}
+    assert news_source._merge_articles([first_image], [duplicate])[0]["image_url"] == first_image["image_url"]
+
+
+def test_provider_normalization_survives_bad_image_metadata():
+    articles = news_source._normalize_articles([
+        {"title": "Bad thumbnail metadata", "url": "https://publisher.example/story", "image": "https://[broken"},
+        {"title": "Good thumbnail metadata", "url": "https://publisher.example/another", "image": "//cdn.publisher.example/photo.jpg"},
+    ], "technology")
+    assert len(articles) == 2
+    assert articles[0]["image_url"] == ""
+    assert articles[1]["image_url"] == "https://cdn.publisher.example/photo.jpg"

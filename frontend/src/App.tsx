@@ -712,10 +712,25 @@ function SourceBar({ feed, count, personalized }: { feed: Feed | null; count: nu
 }
 
 function StoryImage({ story, className = '' }: { story: Story; className?: string }) {
-  return <div className={`story-image tone-${story.tone || 'green'} ${className}${story.image_url ? ' has-image' : ''}`} aria-hidden="true">
-    {story.image_url && <img src={story.image_url} alt="" loading="lazy" referrerPolicy="strict-origin-when-cross-origin" onError={(event) => { event.currentTarget.style.display = 'none'; event.currentTarget.parentElement?.classList.remove('has-image') }} />}
-    {!story.image_url && <><span className="image-orbit" /><span className="image-symbol">{story.category.toLowerCase().includes('sport') ? '◉' : story.category.toLowerCase().includes('science') ? '✳' : '◈'}</span></>}
-  </div>
+  // Reset image state when an article is refreshed with a different image URL.
+  return <StoryImageContent key={story.id + ':' + (story.image_url || '')} story={story} className={className} />
+}
+
+function StoryImageContent({ story, className }: { story: Story; className: string }) {
+  const [state, setState] = useState<'loading' | 'loaded' | 'failed'>(story.image_url ? 'loading' : 'failed')
+  const loaded = state === 'loaded'
+  return <span className={`story-image tone-${story.tone || 'green'} ${className}${loaded ? ' has-image' : ''}`} data-image-state={state} aria-hidden="true">
+    {!loaded && <>
+      <span className="image-orbit" />
+      <span className="image-symbol">{story.category.toLowerCase().includes('sport') ? '◉' : story.category.toLowerCase().includes('science') ? '✳' : '◈'}</span>
+      {state === 'failed' && <span className="image-fallback-label">{story.source_name ? 'Publisher image unavailable' : 'NewsRank illustration'}</span>}
+    </>}
+    {story.image_url && state !== 'failed' && <img
+      src={story.image_url} alt="" loading="lazy" decoding="async"
+      referrerPolicy="strict-origin-when-cross-origin"
+      onLoad={(event) => setState(event.currentTarget.naturalWidth > 0 ? 'loaded' : 'failed')}
+      onError={() => setState('failed')} />}
+  </span>
 }
 
 function useViewportExposure(articleId: string, impressionId: string, profileId: string, onExposure?: (articleId: string, impressionId: string) => void) {

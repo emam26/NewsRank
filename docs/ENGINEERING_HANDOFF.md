@@ -39,3 +39,7 @@ Owner clarification: full email/password signup and login are the primary paths;
 ## NR-009 — frictionless local login preview
 
 Owner requests a temporary credential-free login for UI development. Keep full login/signup fields and use Continue with Google on both. Empty login submits navigate to /reader only when Vite DEV is true, the frontend is loopback, and public-reader mode is false. This is navigation to the existing demo, not authentication; no password request, new identity, cookie, server authorization changes, or admin grant. Preserve real sign-in validation in configured account mode and all production builds. Playwright covers empty local login and public-mode rejection. No change to the approved landing layout.
+
+## NR-010 — article image reliability
+
+Manual QA reports missing article images. Corrected a React state bug: failed remote images previously suppressed the local illustration. Story images retain artwork while loading and render it on failure, including preview dialogs. Use actual publisher images when available. Source deduplication now retains a valid image URL for the same canonical article when another provider had one; validate metadata and reject malformed/insecure URLs. Added synthetic backend and browser regression tests. No server image proxy, unrelated stock photo substitution or publisher scraping introduced. Actual availability depends on source metadata, provider uptime and publisher image policies; verify against the user's configured providers before closing the live-data issue. No deployment.

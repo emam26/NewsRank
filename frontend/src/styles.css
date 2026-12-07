@@ -381,3 +381,9 @@ button:disabled { cursor: not-allowed; opacity: .55; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
 }
+
+/* Keep the original illustration visible until a publisher image really loads. */
+.story-image:not(.has-image) img { opacity: 0; }
+.image-fallback-label { position: absolute; z-index: 1; bottom: 12px; left: 10px; right: 10px; text-align: center; font-size: 10px; line-height: 1.4; font-weight: 600; color: #fff2e4; }
+.row-image .image-fallback-label { display: none; }
+.row-image .image-symbol { font-size: 42px; }

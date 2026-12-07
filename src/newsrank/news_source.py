@@ -533,17 +533,27 @@ def _request_rss(feed_url: str, category: str) -> list[dict]:
 
 
 def _merge_articles(*article_lists: list[dict]) -> list[dict]:
-    """Remove duplicate canonical links while preserving each publisher's original URL."""
+    """Deduplicate links and keep usable image metadata for the same article."""
     result = []
-    seen = set()
+    by_url = {}
     for articles in article_lists:
         for article in articles:
             key = _canonical_url(str(article.get("url") or ""))
-            if not key or key in seen:
+            if not key:
                 continue
-            seen.add(key)
+            image_url = _safe_image_url(article.get("image_url"))
+            if key in by_url:
+                # Provider order, headline, publisher, and original link still
+                # belong to the first result. Only fill missing image metadata
+                # from another result for this exact canonical article.
+                item = by_url[key]
+                if not item.get("image_url") and image_url:
+                    item["image_url"] = image_url
+                continue
             item = dict(article)
+            item["image_url"] = image_url
             item["provider_rank"] = len(result)
+            by_url[key] = item
             result.append(item)
     return result
 
@@ -574,9 +584,27 @@ def _normalize_published_at(value) -> str:
 
 
 def _safe_image_url(value) -> str:
-    url = str(value or "").strip()
-    parsed = urlsplit(url)
-    return url if parsed.scheme == "https" and parsed.hostname else ""
+    """Accept well-formed HTTPS image metadata, not insecure or malformed URLs."""
+    if not isinstance(value, str):
+        return ""
+    url = value.strip()
+    if not url or len(url) > 8192 or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in url):
+        return ""
+    # A protocol-relative thumbnail can be resolved using HTTPS. Do not
+    # silently upgrade an explicit HTTP URL or fetch images on the server.
+    if url.startswith("//"):
+        url = "https:" + url
+    try:
+        parsed = urlsplit(url)
+        if (parsed.scheme != "https" or not parsed.hostname
+                or parsed.username is not None or parsed.password is not None
+                or "\\" in url):
+            return ""
+        # Accessing port validates malformed or out-of-range port values.
+        _ = parsed.port
+    except ValueError:
+        return ""
+    return url
 
 
 class NewsSourceError(Exception):
